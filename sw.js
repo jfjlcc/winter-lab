@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'winter-lab-v0-3';
+const CACHE_NAME = 'winter-lab-v0-4';
 const ASSETS = [
   './',
   './index.html',
