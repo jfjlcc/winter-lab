@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>冬训工作台</title>
+  <meta name="description" content="高中男篮冬训周期、四站轮转、重量自动递进与个人完成度记录。">
+  <meta name="theme-color" content="#0a1017">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="冬训">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-copy">
+          <p class="eyebrow">高中男篮 · 冬训</p>
+          <h1>冬训工作台</h1>
+        </div>
+      </div>
+      <span class="version-pill">v0.2 · 离线</span>
+    </header>
+
+    <main id="main" class="main"></main>
+
+    <nav class="bottom-nav" aria-label="主导航">
+      <button type="button" class="nav-item active" data-action="switch-tab" data-tab="training" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 9v6M17.5 9v6M4 10v4M20 10v4M6.5 12h11"/></svg>
+        <span>训练</span>
+      </button>
+      <button type="button" class="nav-item" data-action="switch-tab" data-tab="plan">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="3"/><path d="M8 3v4M16 3v4M3.5 10h17"/></svg>
+        <span>计划</span>
+      </button>
+      <button type="button" class="nav-item" data-action="switch-tab" data-tab="weights">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.2 7.5a2.8 2.8 0 0 1 5.6 0"/><path d="M7 8.5h10l1.7 9.2a2 2 0 0 1-2 2.3H7.3a2 2 0 0 1-2-2.3L7 8.5Z"/></svg>
+        <span>重量</span>
+      </button>
+      <button type="button" class="nav-item" data-action="switch-tab" data-tab="kpi">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V11M12 20V4M19 20v-6"/></svg>
+        <span>KPI</span>
+      </button>
+      <button type="button" class="nav-item" data-action="switch-tab" data-tab="settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="./logic.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
