@@ -13,6 +13,7 @@
   const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   const STATIONS = ['A', 'B', 'C', 'D'];
   const TEMPLATE_ORDER = ['base', 'trapbar', 'pushup'];
+  const DEFAULT_TEMPLATE_ASSIGNMENTS = { 0: 'base', 2: 'trapbar', 4: 'pushup' };
   const WEEK_NUMBERS = [1, 2, 3, 4, 5, 6, 8];
   const KPI_METRICS = [
     { key: 'squat', label: '深蹲', shortLabel: '深蹲', unit: 'kg' },
@@ -328,132 +329,165 @@
     };
   }
 
+  function makeCycle(entries) {
+    return { entries: entries };
+  }
+
   function getDefaultTemplates() {
     return {
       base: {
         id: 'base',
         name: '原版',
         description: '周日 · 原版四循环',
-        stations: {
-          A: [
+        cycles: [
+          makeCycle([
             defaultEntry('squat', 4, '8–10'),
             defaultEntry('boxjump', 4, '5'),
             defaultEntry('crunch', 4, '12–15')
-          ],
-          B: [
+          ]),
+          makeCycle([
             defaultEntry('bench', 4, '8–10'),
             defaultEntry('pullup', 4, '6–10'),
             defaultEntry('vup', 4, '12–15')
-          ],
-          C: [
+          ]),
+          makeCycle([
             defaultEntry('bulgarian', 4, '8–10/腿'),
             defaultEntry('lungejump', 4, '8/腿'),
             defaultEntry('twist', 4, '12–15')
-          ],
-          D: [
+          ]),
+          makeCycle([
             defaultEntry('ohp', 4, '8–10'),
             defaultEntry('lateral', 4, '12–15'),
             defaultEntry('plank', 4, '30–45秒')
-          ]
-        }
+          ])
+        ]
       },
       trapbar: {
         id: 'trapbar',
         name: '六角杠铃硬拉版',
         description: '周二 · A站主项换六角杠铃硬拉',
-        stations: {
-          A: [
+        cycles: [
+          makeCycle([
             defaultEntry('trapbar', 4, '8–10'),
             defaultEntry('boxjump', 4, '5'),
             defaultEntry('crunch', 4, '12–15')
-          ],
-          B: [
+          ]),
+          makeCycle([
             defaultEntry('bench', 4, '8–10'),
             defaultEntry('pullup', 4, '6–10'),
             defaultEntry('vup', 4, '12–15')
-          ],
-          C: [
+          ]),
+          makeCycle([
             defaultEntry('bulgarian', 4, '8–10/腿'),
             defaultEntry('lungejump', 4, '8/腿'),
             defaultEntry('twist', 4, '12–15')
-          ],
-          D: [
+          ]),
+          makeCycle([
             defaultEntry('ohp', 4, '8–10'),
             defaultEntry('lateral', 4, '12–15'),
             defaultEntry('plank', 4, '30–45秒')
-          ]
-        }
+          ])
+        ]
       },
       pushup: {
         id: 'pushup',
         name: '俯卧撑版',
         description: '周四 · B站主项换俯卧撑',
-        stations: {
-          A: [
+        cycles: [
+          makeCycle([
             defaultEntry('squat', 4, '8–10'),
             defaultEntry('boxjump', 4, '5'),
             defaultEntry('crunch', 4, '12–15')
-          ],
-          B: [
+          ]),
+          makeCycle([
             defaultEntry('pushup', 4, '10–15'),
             defaultEntry('pullup', 4, '6–10'),
             defaultEntry('vup', 4, '12–15')
-          ],
-          C: [
+          ]),
+          makeCycle([
             defaultEntry('bulgarian', 4, '8–10/腿'),
             defaultEntry('lungejump', 4, '8/腿'),
             defaultEntry('twist', 4, '12–15')
-          ],
-          D: [
+          ]),
+          makeCycle([
             defaultEntry('ohp', 4, '8–10'),
             defaultEntry('lateral', 4, '12–15'),
             defaultEntry('plank', 4, '30–45秒')
-          ]
-        }
+          ])
+        ]
       }
     };
+  }
+
+  function normalizeEntry(raw, fallback) {
+    const old = raw && typeof raw === 'object' ? raw : null;
+    const base = fallback || { ex: 'custom', name: '新动作', sets: 4, reps: '8–10', loadType: 'none', increment: 0 };
+    const key = old && (old.ex || old.key) ? String(old.ex || old.key) : String(base.ex);
+    const catalog = EXERCISES[key] || {};
+    const name = old && old.name ? String(old.name) : (catalog.name || base.name || key);
+    const requestedLoadType = old && old.loadType ? old.loadType : (catalog.loadType || base.loadType || 'none');
+    const validLoadType = LOAD_TYPES.some(function (item) { return item.key === requestedLoadType; }) ? requestedLoadType : 'none';
+    let increment = 0;
+    if (validLoadType === 'barbellLower') increment = 5;
+    else if (validLoadType === 'barbellUpper') increment = 2.5;
+    else if (old && Number.isFinite(Number(old.increment))) increment = Number(old.increment);
+    else if (catalog && Number.isFinite(Number(catalog.increment))) increment = Number(catalog.increment);
+    return {
+      ex: key,
+      name: name,
+      sets: old && Number(old.sets) > 0 ? Number(old.sets) : (Number(base.sets) || 4),
+      reps: old && old.reps !== undefined && old.reps !== null && String(old.reps) !== '' ? String(old.reps) : String(base.reps),
+      loadType: validLoadType,
+      increment: increment
+    };
+  }
+
+  function normalizeCycles(rawCycles, defaultCycles, legacyStations) {
+    let source = null;
+    if (Array.isArray(rawCycles)) source = rawCycles;
+    else if (legacyStations && typeof legacyStations === 'object') {
+      source = Object.keys(legacyStations).filter(function (key) {
+        return Array.isArray(legacyStations[key]);
+      }).map(function (key) {
+        return { entries: legacyStations[key] };
+      });
+    }
+    if (!source || !source.length) return clone(defaultCycles || [makeCycle([])]);
+    return source.map(function (rawCycle, cycleIndex) {
+      const oldEntries = rawCycle && Array.isArray(rawCycle.entries) ? rawCycle.entries : [];
+      const fallbackCycle = defaultCycles && defaultCycles[cycleIndex];
+      const fallbackEntries = fallbackCycle && Array.isArray(fallbackCycle.entries) ? fallbackCycle.entries : [];
+      return {
+        entries: oldEntries.filter(function (entry) { return entry && typeof entry === 'object'; }).map(function (entry, entryIndex) {
+          return normalizeEntry(entry, fallbackEntries[entryIndex] || null);
+        })
+      };
+    });
   }
 
   function normalizeTemplates(rawTemplates) {
     const defaults = getDefaultTemplates();
     const source = rawTemplates && typeof rawTemplates === 'object' ? rawTemplates : {};
+    const sourceIds = Object.keys(source).filter(function (tid) {
+      return source[tid] && typeof source[tid] === 'object';
+    });
+    const ids = sourceIds.length ? sourceIds : TEMPLATE_ORDER.slice();
     const output = {};
-    TEMPLATE_ORDER.forEach(function (tid) {
-      const def = defaults[tid];
+    ids.forEach(function (tid, index) {
       const raw = source[tid] && typeof source[tid] === 'object' ? source[tid] : null;
-      const template = {
+      const def = defaults[tid];
+      const fallbackCycles = def ? def.cycles : null;
+      const fallbackName = def ? def.name : '模板 ' + (index + 1);
+      const fallbackDescription = def ? def.description : '';
+      const name = raw && raw.name && String(raw.name).trim() ? String(raw.name) : fallbackName;
+      const description = raw && raw.description !== undefined ? String(raw.description) : fallbackDescription;
+      const cycles = normalizeCycles(raw && raw.cycles, fallbackCycles, raw && raw.stations);
+      output[tid] = {
         id: tid,
-        name: raw && raw.name ? String(raw.name) : def.name,
-        description: raw && raw.description ? String(raw.description) : def.description,
-        stations: {}
+        name: name,
+        description: description,
+        cycles: cycles
       };
-      STATIONS.forEach(function (station) {
-        const defEntries = def.stations[station];
-        const rawEntries = raw && raw.stations && Array.isArray(raw.stations[station]) ? raw.stations[station] : null;
-        template.stations[station] = [0, 1, 2].map(function (index) {
-          const base = defEntries[index];
-          const old = rawEntries ? rawEntries[index] : null;
-          const key = old && (old.ex || old.key) ? String(old.ex || old.key) : base.ex;
-          const catalog = EXERCISES[key];
-          const name = old && old.name ? String(old.name) : (catalog ? catalog.name : base.name);
-          const loadType = old && old.loadType ? old.loadType : (catalog ? catalog.loadType : base.loadType);
-          const validLoadType = LOAD_TYPES.some(function (item) { return item.key === loadType; }) ? loadType : 'none';
-          let increment = 0;
-          if (validLoadType === 'barbellLower') increment = 5;
-          else if (validLoadType === 'barbellUpper') increment = 2.5;
-          else if (old && Number.isFinite(Number(old.increment))) increment = Number(old.increment);
-          else if (catalog && Number.isFinite(Number(catalog.increment))) increment = Number(catalog.increment);
-          return {
-            ex: key,
-            name: name,
-            sets: old && Number(old.sets) ? Number(old.sets) : base.sets,
-            reps: old && old.reps !== undefined && old.reps !== null && String(old.reps) !== '' ? String(old.reps) : base.reps,
-            loadType: validLoadType,
-            increment: increment
-          };
-        });
-      });
-      output[tid] = template;
     });
     return output;
   }
@@ -474,15 +508,16 @@
       });
     }
     return {
-      version: 3,
+      version: 4,
       roster: roster,
       groups: [
-        { id: 'g1', name: '1组', startStation: 0 },
-        { id: 'g2', name: '2组', startStation: 1 },
-        { id: 'g3', name: '3组', startStation: 2 },
-        { id: 'g4', name: '4组', startStation: 3 }
+        { id: 'g1', name: '1组' },
+        { id: 'g2', name: '2组' },
+        { id: 'g3', name: '3组' },
+        { id: 'g4', name: '4组' }
       ],
       templates: getDefaultTemplates(),
+      templateAssignments: clone(DEFAULT_TEMPLATE_ASSIGNMENTS),
       weights: {},
       logs: {},
       tests: {},
@@ -499,11 +534,35 @@
     return state.groups.find(function (g) { return g.id === groupId; });
   }
 
+  function getTemplateOrder(state) {
+    return state.templates && typeof state.templates === 'object' ? Object.keys(state.templates) : [];
+  }
+
+  function normalizeTemplateAssignments(rawAssignments, templates) {
+    const output = {};
+    const ids = getTemplateOrder({ templates: templates || {} });
+    TRAINING_DAYS.forEach(function (weekday) {
+      const rawId = rawAssignments && (rawAssignments[weekday] || rawAssignments[String(weekday)]);
+      const defaultId = DEFAULT_TEMPLATE_ASSIGNMENTS[weekday];
+      if (rawId && templates && templates[rawId]) output[weekday] = rawId;
+      else if (defaultId && templates && templates[defaultId]) output[weekday] = defaultId;
+      else output[weekday] = ids[0] || '';
+    });
+    return output;
+  }
+
   function getTemplate(state, templateId) {
-    return state.templates[templateId] || state.templates.base;
+    const ids = getTemplateOrder(state);
+    if (!ids.length) return null;
+    return (templateId && state.templates[templateId]) || state.templates[ids[0]];
   }
 
   function getSessionTemplate(state, session) {
+    const assignments = state.templateAssignments || {};
+    const assignedId = assignments[session.weekday] || assignments[String(session.weekday)];
+    if (assignedId && state.templates && state.templates[assignedId]) {
+      return state.templates[assignedId];
+    }
     return getTemplate(state, session.templateId);
   }
 
@@ -515,29 +574,48 @@
   function getSessionTotalSets(state, session) {
     const template = getSessionTemplate(state, session);
     let total = 0;
-    STATIONS.forEach(function (station) {
-      (template.stations[station] || []).forEach(function (entry) {
+    (template.cycles || []).forEach(function (cycle) {
+      (cycle.entries || []).forEach(function (entry) {
         total += Number(entry.sets) || 0;
       });
     });
     return total;
   }
 
-  function getGroupRotation(state, groupId) {
-    const group = getGroup(state, groupId);
-    const start = group ? Number(group.startStation) || 0 : 0;
-    return [0, 1, 2, 3].map(function (i) {
-      return STATIONS[(start + i) % 4];
-    });
+  function cycleLabel(index) {
+    let n = Math.max(0, Number(index) || 0) + 1;
+    let label = '';
+    while (n > 0) {
+      label = String.fromCharCode(65 + ((n - 1) % 26)) + label;
+      n = Math.floor((n - 1) / 26);
+    }
+    return label;
+  }
+
+  function getGroupRotation(state, groupId, template) {
+    let tpl = template;
+    if (!tpl) tpl = getTemplate(state, sessionTemplateFallbackId(state));
+    const count = tpl && Array.isArray(tpl.cycles) ? tpl.cycles.length : 0;
+    if (!count) return [];
+    const groupIndex = state.groups.findIndex(function (g) { return g.id === groupId; });
+    const start = ((groupIndex < 0 ? 0 : groupIndex) % count + count) % count;
+    const order = [];
+    for (let i = 0; i < count; i++) order.push((start + i) % count);
+    return order;
+  }
+
+  function sessionTemplateFallbackId(state) {
+    return (state && state.templateAssignments && state.templateAssignments[0]) || getTemplateOrder(state)[0];
   }
 
   function getExerciseDefinition(state, key) {
-    for (const tid of TEMPLATE_ORDER) {
-      const template = state.templates && state.templates[tid];
+    for (const tid of getTemplateOrder(state)) {
+      const template = state.templates[tid];
       if (!template) continue;
-      for (const station of STATIONS) {
-        const found = (template.stations[station] || []).find(function (entry) { return entry.ex === key; });
-        if (found) {
+      for (let cycleIndex = 0; cycleIndex < (template.cycles || []).length; cycleIndex++) {
+        const entries = template.cycles[cycleIndex].entries || [];
+        for (const found of entries) {
+          if (found.ex !== key) continue;
           const catalog = EXERCISES[key] || {};
           return {
             ex: key,
@@ -547,7 +625,8 @@
             sets: Number(found.sets) || 4,
             reps: found.reps || '',
             templateId: tid,
-            station: station
+            cycleIndex: cycleIndex,
+            cycleLabel: cycleLabel(cycleIndex)
           };
         }
       }
@@ -562,7 +641,8 @@
       sets: 4,
       reps: '',
       templateId: null,
-      station: null
+      cycleIndex: null,
+      cycleLabel: ''
     };
   }
 
@@ -578,11 +658,11 @@
 
   function getUsedLoadedExercises(state) {
     const found = new Set();
-    TEMPLATE_ORDER.forEach(function (tid) {
+    getTemplateOrder(state).forEach(function (tid) {
       const template = state.templates[tid];
       if (!template) return;
-      STATIONS.forEach(function (station) {
-        (template.stations[station] || []).forEach(function (entry) {
+      (template.cycles || []).forEach(function (cycle) {
+        (cycle.entries || []).forEach(function (entry) {
           if (entry.loadType && entry.loadType !== 'none') found.add(entry.ex);
         });
       });
@@ -998,6 +1078,7 @@
     next.roster = clone(state.roster || next.roster);
     next.groups = clone(state.groups || next.groups);
     next.templates = state.templates ? clone(state.templates) : next.templates;
+    if (state.templateAssignments) next.templateAssignments = clone(state.templateAssignments);
     if (state.macro) next.macro = clone(state.macro);
     const sample = {
       g1: { squat: 40, trapbar: 50, bench: 30, bulgarian: 8, ohp: 10, lateral: 5, twist: 8 },
@@ -1063,6 +1144,7 @@
     WEEKDAYS: WEEKDAYS,
     STATIONS: STATIONS,
     TEMPLATE_ORDER: TEMPLATE_ORDER,
+    DEFAULT_TEMPLATE_ASSIGNMENTS: DEFAULT_TEMPLATE_ASSIGNMENTS,
     WEEK_NUMBERS: WEEK_NUMBERS,
     KPI_METRICS: KPI_METRICS,
     EXERCISES: EXERCISES,
@@ -1100,11 +1182,14 @@
     createDefaultState: createDefaultState,
     getGroupAthletes: getGroupAthletes,
     getGroup: getGroup,
+    getTemplateOrder: getTemplateOrder,
+    normalizeTemplateAssignments: normalizeTemplateAssignments,
     getTemplate: getTemplate,
     getSessionTemplate: getSessionTemplate,
     getTemplateLabel: getTemplateLabel,
     getSessionTotalSets: getSessionTotalSets,
     getGroupRotation: getGroupRotation,
+    cycleLabel: cycleLabel,
     getExerciseDefinition: getExerciseDefinition,
     getExerciseName: getExerciseName,
     getExerciseLoadType: getExerciseLoadType,

@@ -3,7 +3,16 @@
 
   const L = window.WLLogic;
   const STORAGE_KEY = 'winter-lab-v1';
-  const GROUP_COLORS = { g1: '#e66f2f', g2: '#3785b8', g3: '#7966c9', g4: '#b98a1e' };
+  const CYCLE_TONES = [
+    { bg: '#fff0e2', fg: '#b65a20' },
+    { bg: '#e9f4fb', fg: '#2d6d95' },
+    { bg: '#f0edff', fg: '#6752b6' },
+    { bg: '#e9f6f1', fg: '#287867' },
+    { bg: '#fff4d9', fg: '#94681b' },
+    { bg: '#ffecef', fg: '#a14d5a' },
+    { bg: '#e8f3f4', fg: '#3f707a' },
+    { bg: '#f0eef5', fg: '#6a5b82' }
+  ];
   const WEEK_SHORT = { 1: '适应', 2: '递进', 3: '递进', 4: '递进', 5: '递进', 6: '递进', 7: '休', 8: '回归' };
   const HTML_ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -19,7 +28,8 @@
     kpiMode: 'overview',
     kpiGroup: 'all',
     testDate: null,
-    testMetric: 'squat'
+    testMetric: 'squat',
+    openDetails: new Set()
   };
 
   function esc(value) {
@@ -36,34 +46,46 @@
     return String(Number(Number(value).toFixed(2)));
   }
 
+  function cycleTone(index) {
+    return CYCLE_TONES[((Number(index) || 0) % CYCLE_TONES.length + CYCLE_TONES.length) % CYCLE_TONES.length];
+  }
+
   function normalizeState(raw) {
     const def = L.createDefaultState();
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.roster)) return def;
 
     const templates = L.normalizeTemplates(raw.templates);
 
-    const groups = def.groups.map(function (defGroup) {
-      const found = Array.isArray(raw.groups) ? raw.groups.find(function (g) { return g.id === defGroup.id; }) : null;
-      return found ? {
-        id: defGroup.id,
-        name: found.name || defGroup.name,
-        startStation: Number.isFinite(Number(found.startStation)) ? Number(found.startStation) : defGroup.startStation
-      } : defGroup;
+    const seenGroupIds = new Set();
+    let groups = (Array.isArray(raw.groups) ? raw.groups : []).filter(function (g) {
+      return g && typeof g === 'object';
+    }).map(function (g, index) {
+      return {
+        id: g.id ? String(g.id) : 'g' + (index + 1),
+        name: g.name ? String(g.name) : '第' + (index + 1) + '组'
+      };
+    }).filter(function (g) {
+      if (seenGroupIds.has(g.id)) return false;
+      seenGroupIds.add(g.id);
+      return true;
     });
+    if (!groups.length) groups = L.clone(def.groups);
+    const firstGroupId = groups[0].id;
 
     const roster = raw.roster.map(function (a, index) {
       return {
         id: a && a.id ? String(a.id) : 'p' + (index + 1),
         name: a && a.name ? String(a.name) : '队员' + String(index + 1).padStart(2, '0'),
-        group: a && groups.some(function (g) { return g.id === a.group; }) ? a.group : 'g1'
+        group: a && groups.some(function (g) { return g.id === a.group; }) ? a.group : firstGroupId
       };
     });
 
     return {
-      version: 3,
+      version: 4,
       roster: roster,
       groups: groups,
       templates: templates,
+      templateAssignments: L.normalizeTemplateAssignments(raw.templateAssignments, templates),
       weights: raw.weights && typeof raw.weights === 'object' ? raw.weights : {},
       logs: raw.logs && typeof raw.logs === 'object' ? raw.logs : {},
       tests: raw.tests && typeof raw.tests === 'object' ? raw.tests : {},
@@ -166,9 +188,24 @@
     centerScrollableStrip('.week-jump-strip', '.week-jump.active');
   }
 
+  function captureOpenDetails() {
+    if (!document.querySelector('.settings-view')) return;
+    const open = new Set();
+    document.querySelectorAll('details[data-detail-key]').forEach(function (details) {
+      if (details.open) open.add(details.dataset.detailKey);
+    });
+    ui.openDetails = open;
+  }
+
+  function openAttribute(key) {
+    return ui.openDetails && ui.openDetails.has(key) ? ' open' : '';
+  }
+
   function render(options) {
     const opts = options || {};
     const scrollY = window.scrollY;
+    captureOpenDetails();
+    if (opts.openDetail) ui.openDetails.add(opts.openDetail);
     ensureUi();
     let html = '';
     if (ui.tab === 'macro') html = renderMacro();
@@ -370,7 +407,7 @@
       return '<button type="button" class="day-row" data-action="open-day" data-date="' + session.date + '">' +
         '<span class="day-row-date"><span class="day-weekday">' + L.weekdayCN(session.date) + '</span><span class="day-md">' +
         esc(L.formatShort(session.date)) + '</span></span><span class="day-row-main"><span class="day-row-title">' +
-        esc(template.name) + '</span><span class="day-row-desc">' + esc(template.description || '四站轮转') + '</span></span>' +
+        esc(template.name) + '</span><span class="day-row-desc">' + esc(template.description || '循环轮转') + '</span></span>' +
         '<span class="day-row-sets">' + totalSets + '组</span><span class="phase-chev">›</span></button>';
     }).join('');
 
@@ -444,19 +481,22 @@
     const totalSets = L.getSessionTotalSets(state, session);
     const group = getSelectedGroup();
     const members = L.getGroupAthletes(state, group.id);
-    const rotation = L.getGroupRotation(state, group.id);
+    const rotation = L.getGroupRotation(state, group.id, template);
     const phase = L.getMacroPhase(state, session.weekIndex);
     const weekLoad = L.getWeeklyLoad(state, session.weekIndex);
     const score = L.getMacroLoadIndex(weekLoad.volume, weekLoad.intensity);
     const level = L.getLoadLevel(score);
     const weekSessions = getSessionsForWeek(session.weekIndex);
     const phaseColor = phase ? phase.color : '#647f98';
-    const exerciseCount = template.stations ? L.STATIONS.reduce(function (sum, station) {
-      return sum + ((template.stations[station] || []).length);
-    }, 0) : 12;
+    const exerciseCount = (template.cycles || []).reduce(function (sum, cycle) {
+      return sum + ((cycle.entries || []).length);
+    }, 0);
 
-    const stationHtml = rotation.map(function (station, index) {
-      const entries = (template.stations[station] || []);
+    const stationHtml = rotation.map(function (cycleIndex, index) {
+      const cycle = (template.cycles || [])[cycleIndex] || { entries: [] };
+      const entries = cycle.entries || [];
+      const cycleName = L.cycleLabel(cycleIndex);
+      const tone = cycleTone(cycleIndex);
       const rows = entries.map(function (entry) {
         const loaded = entry.loadType && entry.loadType !== 'none';
         let weightTag = '';
@@ -471,14 +511,15 @@
           '</div></div><div class="exercise-right"><span class="ex-reps">' + entry.sets + '组 × ' + esc(entry.reps) + '</span>' +
           weightTag + '</div></div>';
       }).join('');
-      return '<section class="card station-card"><div class="station-head"><span class="station-badge station-' + station + '">' +
-        station + '</span><div class="station-title">' + station + ' 循环</div><span class="station-step">第' + (index + 1) +
-        '站</span></div><div class="exercise-list">' + rows + '</div></section>';
+      return '<section class="card station-card"><div class="station-head"><span class="station-badge" style="background:' +
+        tone.bg + ';color:' + tone.fg + '">' + cycleName + '</span><div class="station-title">' + cycleName +
+        ' 循环</div><span class="station-step">第' + (index + 1) + '循环</span></div><div class="exercise-list">' +
+        (rows || '<div class="cycle-empty">这个循环还没有动作</div>') + '</div></section>';
     }).join('');
 
     const effectCard = '<section class="card day-effect" style="--phase-color:' + esc(phaseColor) + '">' +
       '<div class="effect-copy"><p class="section-kicker">今日训练效果</p><h2>' + esc(phase ? phase.name : '每日训练') + '</h2><p>' +
-      esc(phase ? phase.focus : '完成四站训练，按计划重量执行。') + '</p></div>' +
+      esc(phase ? phase.focus : '按计划完成所有循环，按目标重量执行。') + '</p></div>' +
       '<div class="effect-load" style="background:' + esc(level.color) + '"><strong>' + esc(level.label) + '</strong><span>负荷 ' + score + '</span></div>' +
       '<div class="effect-grid"><div><strong>' + totalSets + '</strong><span>组 / 人</span></div><div><strong>' + exerciseCount +
       '</strong><span>个动作</span></div><div><strong>' + weekLoad.volume + ' / ' + weekLoad.intensity + '</strong><span>容量 / 强度</span></div>' +
@@ -494,11 +535,13 @@
 
     return '<div class="view day-view">' + header + effectCard + groupTabsHtml() +
       '<div class="card group-card"><div class="group-title-row"><div><div class="group-title">' + esc(group.name) + ' · ' +
-      members.length + ' 人</div><div class="group-meta">四站全做，完成一个循环再换下一个</div></div><span class="chip">' +
+      members.length + ' 人</div><div class="group-meta">所有循环全做，完成一个循环再换下一个</div></div><span class="chip">' +
       esc(L.getPhaseForWeek(session.weekIndex) || (phase ? phase.shortName : '')) + '</span></div><div class="member-chips">' +
       members.map(function (athlete) { return '<span class="member-chip">' + esc(athlete.name) + '</span>'; }).join('') +
-      '</div><div class="rotation-line"><span class="hint">轮转顺序</span>' + rotation.map(function (station, index) {
-        return (index ? '<span class="arrow">→</span>' : '') + '<span class="rot-badge station-' + station + '">' + station + '</span>';
+      '</div><div class="rotation-line"><span class="hint">轮转顺序</span>' + rotation.map(function (cycleIndex, index) {
+        const tone = cycleTone(cycleIndex);
+        return (index ? '<span class="arrow">→</span>' : '') + '<span class="rot-badge" style="background:' + tone.bg +
+          ';color:' + tone.fg + '">' + L.cycleLabel(cycleIndex) + '</span>';
       }).join('') + '</div></div>' +
       stationHtml + '</div>';
   }
@@ -780,53 +823,97 @@
     return renderKpiOverview();
   }
 
+  function assignedDaysLabel(tid) {
+    return L.TRAINING_DAYS.filter(function (weekday) {
+      return state.templateAssignments && state.templateAssignments[weekday] === tid;
+    }).map(function (weekday) { return L.WEEKDAYS[weekday]; }).join('/');
+  }
+
   function renderSettings() {
+    const groupRows = state.groups.map(function (g, index) {
+      const count = L.getGroupAthletes(state, g.id).length;
+      return '<div class="group-edit-row"><span class="group-index">' + (index + 1) + '</span>' +
+        '<input class="text-input" type="text" value="' + esc(g.name) + '" data-change="group-name" data-group="' + esc(g.id) +
+        '" aria-label="分组名称"><span class="group-count">' + count + ' 人</span>' +
+        '<button type="button" class="row-remove" data-action="remove-group" data-group="' + esc(g.id) + '" aria-label="删除分组 ' +
+        esc(g.name) + '" title="' + (count > 0 ? '先把这个组的队员移到其他组' : '删除分组') + '"' +
+        (state.groups.length <= 1 ? ' disabled' : '') + '>×</button></div>';
+    }).join('');
+
     const rosterRows = state.roster.map(function (athlete) {
       const groupOptions = state.groups.map(function (g) {
         return '<option value="' + esc(g.id) + '"' + (athlete.group === g.id ? ' selected' : '') + '>' + esc(g.name) + '</option>';
       }).join('');
       return '<div class="roster-row"><input class="text-input" type="text" value="' + esc(athlete.name) +
         '" data-change="athlete-name" data-athlete="' + esc(athlete.id) + '" aria-label="队员姓名"><select class="select" data-change="athlete-group" data-athlete="' +
-        esc(athlete.id) + '" aria-label="分组">' + groupOptions + '</select></div>';
+        esc(athlete.id) + '" aria-label="分组">' + groupOptions + '</select><button type="button" class="row-remove" data-action="remove-athlete" data-athlete="' +
+        esc(athlete.id) + '" aria-label="删除队员 ' + esc(athlete.name) + '" title="删除队员">×</button></div>';
     }).join('');
 
-    const stationRows = state.groups.map(function (g) {
-      const start = L.STATIONS[((Number(g.startStation) || 0) % 4 + 4) % 4];
-      const options = L.STATIONS.map(function (station, index) {
-        return '<option value="' + index + '"' + ((Number(g.startStation) || 0) % 4 === index ? ' selected' : '') + '>' + station + '</option>';
+    const templateOrder = L.getTemplateOrder(state);
+    const assignmentRows = L.TRAINING_DAYS.map(function (weekday) {
+      const current = state.templateAssignments && state.templateAssignments[weekday];
+      const options = templateOrder.map(function (tid) {
+        return '<option value="' + esc(tid) + '"' + (current === tid ? ' selected' : '') + '>' + esc(state.templates[tid].name) + '</option>';
       }).join('');
-      return '<div class="station-setup-row"><div class="station-setup-label"><span class="rot-badge station-' + start + '">' +
-        start + '</span>' + esc(g.name) + '</div><select class="select" data-change="start-station" data-group="' + esc(g.id) +
-        '" aria-label="' + esc(g.name) + '起始站">' + options + '</select></div>';
+      return '<label class="day-assign-row"><span>' + L.WEEKDAYS[weekday] + '</span><select class="select" data-change="template-assignment" data-weekday="' +
+        weekday + '" aria-label="' + L.WEEKDAYS[weekday] + '使用的模板">' + options + '</select></label>';
     }).join('');
 
-    const templateBlocks = L.TEMPLATE_ORDER.map(function (tid) {
+    const templateBlocks = templateOrder.map(function (tid) {
       const template = state.templates[tid];
       if (!template) return '';
-      const stations = L.STATIONS.map(function (station) {
-        const entries = template.stations[station] || [];
+      const assignedDays = assignedDaysLabel(tid);
+      const totalActions = (template.cycles || []).reduce(function (sum, cycle) { return sum + (cycle.entries || []).length; }, 0);
+      const totalSets = (template.cycles || []).reduce(function (sum, cycle) {
+        return sum + (cycle.entries || []).reduce(function (inner, entry) { return inner + (Number(entry.sets) || 0); }, 0);
+      }, 0);
+      const cycleBlocks = (template.cycles || []).map(function (cycle, cycleIndex) {
+        const entries = cycle.entries || [];
+        const cycleName = L.cycleLabel(cycleIndex);
+        const tone = cycleTone(cycleIndex);
         const rows = entries.map(function (entry, index) {
           const loadOptions = L.LOAD_TYPES.map(function (type) {
             return '<option value="' + esc(type.key) + '"' + (entry.loadType === type.key ? ' selected' : '') + '>' + esc(type.label) + '</option>';
           }).join('');
           return '<div class="ts-row">' +
-            '<input class="text-input ts-name" type="text" value="' + esc(entry.name) + '" placeholder="动作名称" data-change="template-name" data-tid="' +
-            tid + '" data-station="' + station + '" data-index="' + index + '" aria-label="' + station + '站动作' + (index + 1) + '名称">' +
-            '<select class="select ts-load" data-change="template-load" data-tid="' + tid + '" data-station="' + station +
-            '" data-index="' + index + '" aria-label="' + station + '站动作' + (index + 1) + '负重规则">' + loadOptions + '</select>' +
-            '<input class="text-input ts-reps" type="text" value="' + esc(entry.reps) + '" data-change="template-reps" data-tid="' + tid +
-            '" data-station="' + station + '" data-index="' + index + '" aria-label="' + station + '站动作' + (index + 1) + '次数">' +
+            '<input class="text-input ts-name" type="text" value="' + esc(entry.name) + '" placeholder="动作名称" data-change="action-name" data-tid="' +
+            esc(tid) + '" data-cycle="' + cycleIndex + '" data-index="' + index + '" aria-label="' + cycleName + '循环动作' + (index + 1) + '名称">' +
+            '<input class="text-input ts-reps" type="text" value="' + esc(entry.reps) + '" data-change="action-reps" data-tid="' + esc(tid) +
+            '" data-cycle="' + cycleIndex + '" data-index="' + index + '" aria-label="' + cycleName + '循环动作' + (index + 1) + '次数">' +
+            '<button type="button" class="row-remove ts-remove" data-action="remove-entry" data-tid="' + esc(tid) + '" data-cycle="' + cycleIndex +
+            '" data-index="' + index + '" aria-label="删除动作 ' + esc(entry.name) + '" title="删除动作">×</button>' +
+            '<select class="select ts-load" data-change="action-load" data-tid="' + esc(tid) + '" data-cycle="' + cycleIndex +
+            '" data-index="' + index + '" aria-label="' + cycleName + '循环动作' + (index + 1) + '负重规则">' + loadOptions + '</select>' +
             '</div>';
         }).join('');
-        return '<div class="template-station"><div class="template-station-title"><span class="rot-badge station-' + station + '">' +
-          station + '</span>' + station + ' 循环</div><div class="ts-head"><span>动作名称</span><span>负重规则</span><span>组次</span></div>' + rows + '</div>';
+        return '<section class="cycle-block" style="--cycle-bg:' + tone.bg + ';--cycle-fg:' + tone.fg + '">' +
+          '<div class="cycle-head"><div class="cycle-title"><span class="cycle-badge">' + cycleName + '</span><div><strong>' + cycleName +
+          ' 循环</strong><small>' + entries.length + ' 个动作</small></div></div>' +
+          '<button type="button" class="text-btn cycle-remove" data-action="remove-cycle" data-tid="' + esc(tid) + '" data-cycle="' + cycleIndex +
+          '"' + ((template.cycles || []).length <= 1 ? ' disabled' : '') + '>删除循环</button></div>' +
+          '<div class="cycle-entries">' + (rows || '<div class="cycle-empty">这个循环还没有动作，点下面的按钮添加。</div>') + '</div>' +
+          '<button type="button" class="btn btn-ghost btn-small add-entry-btn" data-action="add-entry" data-tid="' + esc(tid) +
+          '" data-cycle="' + cycleIndex + '">＋ 添加动作</button></section>';
       }).join('');
-      return '<details class="template-collapse"><summary><span>' + esc(template.description || template.name) + '</span><span class="template-collapse-note">' +
-        esc(template.name) + '</span></summary><div class="template-body">' + stations + '</div></details>';
+      const canDelete = templateOrder.length > 1 && !assignedDays;
+      return '<details class="template-collapse" data-detail-key="template:' + esc(tid) + '"' + openAttribute('template:' + tid) +
+        '><summary><span>' + esc(template.name) + '</span><span class="template-collapse-note">' + esc(assignedDays || '未分配') +
+        '</span></summary><div class="template-body">' +
+        '<div class="template-meta-fields"><label class="field-label">模板名称<input class="text-input" type="text" value="' + esc(template.name) +
+        '" data-change="template-title" data-tid="' + esc(tid) + '"></label><label class="field-label">说明<input class="text-input" type="text" value="' +
+        esc(template.description || '') + '" data-change="template-description" data-tid="' + esc(tid) + '"></label></div>' +
+        '<p class="template-meta-line">' + (template.cycles || []).length + ' 个循环 · ' + totalActions + ' 个动作 · 共 ' + totalSets + ' 组 / 人</p>' +
+        '<div class="cycle-list">' + cycleBlocks + '</div>' +
+        '<div class="template-footer-actions"><button type="button" class="btn btn-ghost btn-small" data-action="add-cycle" data-tid="' + esc(tid) +
+        '">＋ 添加循环</button><button type="button" class="btn btn-danger btn-small" data-action="remove-template" data-tid="' + esc(tid) + '"' +
+        (canDelete ? '' : ' disabled') + ' title="' + (assignedDays ? '先到每日课型里把这一天改用别的模板' : (templateOrder.length <= 1 ? '至少保留一个模板' : '删除模板')) +
+        '">删除模板</button></div></div></details>';
     }).join('');
 
     const phaseBlocks = state.macro.phases.map(function (phase) {
-      return '<details class="phase-edit-block" style="--phase-color:' + esc(phase.color) + '"><summary><span class="phase-dot"></span><span class="phase-edit-title">' +
+      return '<details class="phase-edit-block" data-detail-key="phase:' + esc(phase.id) + '" style="--phase-color:' + esc(phase.color) + '"' +
+        openAttribute('phase:' + phase.id) + '><summary><span class="phase-dot"></span><span class="phase-edit-title">' +
         esc(phase.name) + '</span><span class="summary-sub">W' + phase.startWeek + '–W' + phase.endWeek + '</span></summary>' +
         '<div class="phase-edit-body">' +
         '<label class="field-label">阶段名称<input class="text-input" type="text" value="' + esc(phase.name) + '" data-change="macro-phase-name" data-phase="' +
@@ -845,18 +932,26 @@
         esc(event.date || '') + '" data-change="macro-event-date" data-event="' + esc(event.id) + '"></label></div></div>';
     }).join('');
 
+    const minCycles = Math.min.apply(null, templateOrder.map(function (tid) { return (state.templates[tid].cycles || []).length; }));
+    const rotationWarning = templateOrder.length && state.groups.length > minCycles
+      ? '<p class="template-warning">现在有 ' + state.groups.length + ' 个组，有的模板只有 ' + minCycles + ' 个循环。轮转按分组顺序自动错开，组数多于循环数时会有多组在同一循环。</p>'
+      : '';
+
     return '<div class="view settings-view">' +
-      '<section class="settings-intro"><p class="section-kicker">设置</p><h2>训练设置</h2><p>名单、课程模板和大周期阶段都可以在手机上直接改。</p></section>' +
-      '<details class="card settings-section"><summary>队员与分组<span class="summary-sub">' + state.roster.length + ' 人</span></summary>' +
-      '<div class="settings-body"><p class="settings-note">名字和组别可以直接改。13 人默认分成 3 / 3 / 3 / 4。</p>' +
-      rosterRows + '</div></details>' +
-      '<details class="card settings-section"><summary>四组起始站<span class="summary-sub">错开 ABCD</span></summary>' +
-      '<div class="settings-body"><p class="settings-note">四组错开起始循环，一圈走完每个站始终只有一组。</p>' +
-      stationRows + '</div></details>' +
-      '<details class="card settings-section"><summary>训练模板<span class="summary-sub">动作可直接输入</span></summary>' +
-      '<div class="settings-body"><p class="settings-note">动作名称不再受下拉选项限制，可直接输入任何文字；每行下方的负重规则用于自动算重量。选“自重 / 不计重量”的动作不进入重量表。同一底层动作会共享重量，改负重规则会同步到其他天里的同一动作。周日用原版，周二用六角杠铃版，周四用俯卧撑版。</p>' +
-      templateBlocks + '</div></details>' +
-      '<details class="card settings-section"><summary>大周期阶段<span class="summary-sub">2026–27 · 52 周</span></summary>' +
+      '<section class="settings-intro"><p class="section-kicker">设置</p><h2>训练设置</h2><p>名单、分队、训练模板和大周期阶段都可以在手机上直接改。</p></section>' +
+      '<details class="card settings-section" data-detail-key="settings:people"' + openAttribute('settings:people') + '><summary>队员与分组<span class="summary-sub">' + state.roster.length + ' 人 · ' + state.groups.length + ' 组</span></summary>' +
+      '<div class="settings-body"><p class="settings-note">分组名称可以直接改；点“添加分组”加新组，点“添加队员”加新队员（先放进第一个组，右边的下拉可以改组）。轮转按分组顺序自动错开，不再单独设置起始站。</p>' +
+      '<div class="settings-subsection-head"><span>分组</span><button type="button" class="btn btn-ghost btn-small" data-action="add-group">＋ 添加分组</button></div>' +
+      '<div class="group-edit-list">' + groupRows + '</div>' +
+      '<div class="settings-subsection-head roster-subhead"><span>队员</span><button type="button" class="btn btn-ghost btn-small" data-action="add-athlete">＋ 添加队员</button></div>' +
+      '<div class="roster-list">' + rosterRows + '</div></div></details>' +
+      '<details class="card settings-section" data-detail-key="settings:templates"' + openAttribute('settings:templates') + '><summary>训练模板<span class="summary-sub">' + templateOrder.length + ' 个模板 · 可增删循环</span></summary>' +
+      '<div class="settings-body"><p class="settings-note">每个模板可以改名称、添加或减少循环，每个循环里可以添加或减少动作。动作名称直接输入，负重规则用于自动算重量。每个模板至少保留一个循环，整个应用至少保留一个模板。</p>' +
+      '<div class="template-assignment-panel"><div class="settings-subtitle">每日课型</div><div class="day-assign-list">' + assignmentRows + '</div>' +
+      '<p class="settings-note">给周日、周二、周四各选一个训练模板。新增模板后在这里选用。</p></div>' +
+      '<div class="template-toolbar"><button type="button" class="btn btn-ghost btn-small" data-action="add-template">＋ 新建训练模板</button></div>' +
+      rotationWarning + templateBlocks + '</div></details>' +
+      '<details class="card settings-section" data-detail-key="settings:macro"' + openAttribute('settings:macro') + '><summary>大周期阶段<span class="summary-sub">2026–27 · 52 周</span></summary>' +
       '<div class="settings-body"><p class="settings-note">这里是按大周期表先排的 2026–27 草稿，可改阶段名称、起止周和重点；改完回到“大周期”查看。大周期色带会按阶段颜色显示。</p>' +
       phaseBlocks + '<div class="settings-subtitle">比赛日</div>' + (eventBlocks || '<p class="hint">没有比赛标记</p>') +
       '<div class="data-actions" style="margin-top:12px"><button type="button" class="btn btn-ghost btn-small" data-action="reset-macro">恢复默认大周期</button></div></div></details>' +
@@ -866,16 +961,72 @@
       '<label class="btn btn-ghost import-label">导入备份<input type="file" accept="application/json,.json" data-change="import-file"></label>' +
       '<button type="button" class="btn btn-ghost" data-action="demo">填入演示数据</button>' +
       '<button type="button" class="btn btn-danger" data-action="reset">重置全部</button></div></section>' +
-      '<div class="about-card"><strong>冬训工作台 v0.3</strong><br>2026–27 大周期 · 52 周 · 13 人 · 4 组轮转。<br>效果 KPI：深蹲、卧推、CMJ、硬拉，只看测试日结果。训练记录和完成度不再记录；动作名称可自由输入，大周期、小周期、每日训练和重量递进都可以在手机上查看。</div>' +
+      '<div class="about-card"><strong>冬训工作台 v0.4</strong><br>2026–27 大周期 · 52 周 · 队员和分组可增改 · 模板/循环/动作可增删。<br>效果 KPI：深蹲、卧推、CMJ、硬拉，只看测试日结果。训练记录和完成度不再记录；动作名称可自由输入，大周期、小周期、每日训练和重量递进都可以在手机上查看。</div>' +
       '</div>';
   }
 
-  function updateAthleteName(athleteId, value) {
-    const athlete = state.roster.find(function (a) { return a.id === athleteId; });
-    if (!athlete) return;
-    const name = String(value || '').trim();
-    if (name) athlete.name = name;
-    saveState();
+  function nextId(prefix, ids) {
+    let n = 1;
+    while (ids.indexOf(prefix + n) !== -1) n++;
+    return prefix + n;
+  }
+
+  function uniqueName(base, names) {
+    if (names.indexOf(base) === -1) return base;
+    let n = 2;
+    while (names.indexOf(base + ' ' + n) !== -1) n++;
+    return base + ' ' + n;
+  }
+
+  function allExerciseKeys() {
+    const keys = new Set();
+    L.getTemplateOrder(state).forEach(function (tid) {
+      const template = state.templates[tid];
+      (template.cycles || []).forEach(function (cycle) {
+        (cycle.entries || []).forEach(function (entry) { keys.add(entry.ex); });
+      });
+    });
+    return keys;
+  }
+
+  function newExerciseEntry() {
+    const used = allExerciseKeys();
+    let key;
+    do {
+      key = 'custom-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    } while (used.has(key));
+    return { ex: key, name: '新动作', sets: 4, reps: '8–10', loadType: 'none', increment: 0 };
+  }
+
+  function deleteAthleteReferences(athleteId) {
+    if (state.tests) {
+      Object.keys(state.tests).forEach(function (date) {
+        const test = state.tests[date];
+        if (!test || !test.values) return;
+        delete test.values[athleteId];
+        if (!Object.keys(test.values).length) delete state.tests[date];
+      });
+    }
+    if (state.goals) delete state.goals[athleteId];
+    if (state.logs) {
+      Object.keys(state.logs).forEach(function (date) {
+        if (state.logs[date]) delete state.logs[date][athleteId];
+      });
+    }
+  }
+
+  function deleteGroupReferences(groupId) {
+    if (!state.weights) return;
+    Object.keys(state.weights).forEach(function (key) {
+      if (key.indexOf(groupId + '|') === 0) delete state.weights[key];
+    });
+  }
+
+  function templateEntryAt(tid, cycleIndex, entryIndex) {
+    const template = state.templates[tid];
+    const cycle = template && template.cycles && template.cycles[Number(cycleIndex)];
+    const entry = cycle && cycle.entries && cycle.entries[Number(entryIndex)];
+    return entry ? { template: template, cycle: cycle, entry: entry } : null;
   }
 
   function handleClick(event) {
@@ -1041,6 +1192,150 @@
       return;
     }
 
+    if (action === 'add-athlete') {
+      const id = nextId('p', state.roster.map(function (athlete) { return athlete.id; }));
+      const name = uniqueName('新队员', state.roster.map(function (athlete) { return athlete.name; }));
+      state.roster.push({ id: id, name: name, group: state.groups[0].id });
+      saveState();
+      render({ keepScroll: true });
+      showToast('已添加队员，可在下面改名字和分组');
+      return;
+    }
+
+    if (action === 'remove-athlete') {
+      const athlete = state.roster.find(function (item) { return item.id === el.dataset.athlete; });
+      if (!athlete) return;
+      if (!window.confirm('删除队员「' + athlete.name + '」？这个队员的测试和目标也会删除。')) return;
+      state.roster = state.roster.filter(function (item) { return item.id !== athlete.id; });
+      deleteAthleteReferences(athlete.id);
+      saveState();
+      render({ keepScroll: true });
+      showToast('已删除队员');
+      return;
+    }
+
+    if (action === 'add-group') {
+      const id = nextId('g', state.groups.map(function (group) { return group.id; }));
+      const name = uniqueName('新分组', state.groups.map(function (group) { return group.name; }));
+      state.groups.push({ id: id, name: name });
+      saveState();
+      render({ keepScroll: true });
+      showToast('已添加分组');
+      return;
+    }
+
+    if (action === 'remove-group') {
+      const groupId = el.dataset.group;
+      const group = L.getGroup(state, groupId);
+      if (!group) return;
+      if (state.groups.length <= 1) {
+        showToast('至少保留一个分组');
+        return;
+      }
+      const count = L.getGroupAthletes(state, groupId).length;
+      if (count > 0) {
+        showToast('这个组还有 ' + count + ' 名队员，先把他们改到别的组');
+        return;
+      }
+      if (!window.confirm('删除分组「' + group.name + '」？')) return;
+      state.groups = state.groups.filter(function (item) { return item.id !== groupId; });
+      deleteGroupReferences(groupId);
+      saveState();
+      render({ keepScroll: true });
+      showToast('已删除分组');
+      return;
+    }
+
+    if (action === 'add-template') {
+      const templateOrder = L.getTemplateOrder(state);
+      const id = nextId('tpl-', templateOrder);
+      const name = uniqueName('新模板', templateOrder.map(function (tid) { return state.templates[tid].name; }));
+      state.templates[id] = {
+        id: id,
+        name: name,
+        description: '',
+        cycles: [{ entries: [newExerciseEntry()] }]
+      };
+      saveState();
+      render({ keepScroll: true, openDetail: 'template:' + id });
+      showToast('已新建训练模板，记得选它用于哪一天');
+      return;
+    }
+
+    if (action === 'remove-template') {
+      const tid = el.dataset.tid;
+      const template = state.templates[tid];
+      if (!template) return;
+      if (L.getTemplateOrder(state).length <= 1) {
+        showToast('至少保留一个训练模板');
+        return;
+      }
+      if (assignedDaysLabel(tid)) {
+        showToast('这个模板正用于训练日，先到“每日课型”换掉');
+        return;
+      }
+      if (!window.confirm('删除训练模板「' + template.name + '」？里面的循环和动作也会删除。')) return;
+      delete state.templates[tid];
+      ui.openDetails.delete('template:' + tid);
+      saveState();
+      render({ keepScroll: true });
+      showToast('已删除训练模板');
+      return;
+    }
+
+    if (action === 'add-cycle') {
+      const template = state.templates[el.dataset.tid];
+      if (!template) return;
+      template.cycles = template.cycles || [];
+      template.cycles.push({ entries: [newExerciseEntry()] });
+      saveState();
+      render({ keepScroll: true });
+      showToast('已添加循环');
+      return;
+    }
+
+    if (action === 'remove-cycle') {
+      const template = state.templates[el.dataset.tid];
+      const cycleIndex = Number(el.dataset.cycle);
+      if (!template || !template.cycles || !template.cycles[cycleIndex]) return;
+      if (template.cycles.length <= 1) {
+        showToast('每个模板至少保留一个循环');
+        return;
+      }
+      const entryCount = (template.cycles[cycleIndex].entries || []).length;
+      if (!window.confirm('删除「' + L.cycleLabel(cycleIndex) + ' 循环」和里面的 ' + entryCount + ' 个动作？')) return;
+      template.cycles.splice(cycleIndex, 1);
+      saveState();
+      render({ keepScroll: true });
+      showToast('已删除循环');
+      return;
+    }
+
+    if (action === 'add-entry') {
+      const template = state.templates[el.dataset.tid];
+      const cycle = template && template.cycles && template.cycles[Number(el.dataset.cycle)];
+      if (!cycle) return;
+      cycle.entries = cycle.entries || [];
+      cycle.entries.push(newExerciseEntry());
+      saveState();
+      render({ keepScroll: true });
+      return;
+    }
+
+    if (action === 'remove-entry') {
+      const template = state.templates[el.dataset.tid];
+      const cycle = template && template.cycles && template.cycles[Number(el.dataset.cycle)];
+      const entryIndex = Number(el.dataset.index);
+      const entry = cycle && cycle.entries && cycle.entries[entryIndex];
+      if (!entry) return;
+      if (!window.confirm('删除动作「' + entry.name + '」？')) return;
+      cycle.entries.splice(entryIndex, 1);
+      saveState();
+      render({ keepScroll: true });
+      showToast('已删除动作');
+      return;
+    }
+
     if (action === 'export') {
       exportBackup();
       return;
@@ -1120,71 +1415,131 @@
       return;
     }
 
-    if (change === 'start-station') {
-      const group = L.getGroup(state, el.dataset.group);
-      if (group) group.startStation = Number(el.value) || 0;
-      saveState();
-      return;
-    }
-
     if (change === 'athlete-name') {
-      updateAthleteName(el.dataset.athlete, el.value);
+      const athlete = state.roster.find(function (a) { return a.id === el.dataset.athlete; });
+      if (!athlete) return;
+      const name = String(el.value || '').trim();
+      if (!name) {
+        el.value = athlete.name;
+        showToast('队员姓名不能为空');
+        return;
+      }
+      athlete.name = name;
+      saveState();
       return;
     }
 
     if (change === 'athlete-group') {
       const athlete = state.roster.find(function (a) { return a.id === el.dataset.athlete; });
-      if (athlete) athlete.group = el.value;
+      if (athlete && L.getGroup(state, el.value)) athlete.group = el.value;
+      saveState();
+      render({ keepScroll: true });
+      return;
+    }
+
+    if (change === 'group-name') {
+      const group = L.getGroup(state, el.dataset.group);
+      if (!group) return;
+      const name = String(el.value || '').trim();
+      if (!name) {
+        el.value = group.name;
+        showToast('分组名称不能为空');
+        return;
+      }
+      group.name = name;
+      document.querySelectorAll('.roster-row select option').forEach(function (option) {
+        if (option.value === group.id) option.textContent = name;
+      });
       saveState();
       return;
     }
 
-    if (change === 'template-name') {
+    if (change === 'template-title') {
       const template = state.templates[el.dataset.tid];
-      const entry = template && template.stations[el.dataset.station] && template.stations[el.dataset.station][Number(el.dataset.index)];
-      if (!entry) return;
+      if (!template) return;
       const name = String(el.value || '').trim();
       if (!name) {
-        el.value = entry.name;
+        el.value = template.name;
+        showToast('模板名称不能为空');
+        return;
+      }
+      template.name = name;
+      document.querySelectorAll('details.template-collapse').forEach(function (details) {
+        if (details.dataset.detailKey !== 'template:' + template.id) return;
+        const firstSpan = details.querySelector('summary span');
+        if (firstSpan) firstSpan.textContent = name;
+      });
+      document.querySelectorAll('.day-assign-list select option').forEach(function (option) {
+        if (option.value === template.id) option.textContent = name;
+      });
+      saveState();
+      return;
+    }
+
+    if (change === 'template-description') {
+      const template = state.templates[el.dataset.tid];
+      if (template) template.description = String(el.value || '').trim();
+      saveState();
+      return;
+    }
+
+    if (change === 'template-assignment') {
+      const weekday = Number(el.dataset.weekday);
+      if (!state.templateAssignments) state.templateAssignments = {};
+      if (L.TRAINING_DAYS.indexOf(weekday) === -1 || !state.templates[el.value]) return;
+      state.templateAssignments[weekday] = el.value;
+      saveState();
+      render({ keepScroll: true });
+      return;
+    }
+
+    if (change === 'action-name') {
+      const found = templateEntryAt(el.dataset.tid, el.dataset.cycle, el.dataset.index);
+      if (!found) return;
+      const name = String(el.value || '').trim();
+      if (!name) {
+        el.value = found.entry.name;
         showToast('动作名称不能为空');
         return;
       }
-      entry.name = name;
+      found.entry.name = name;
       saveState();
       return;
     }
 
-    if (change === 'template-load') {
-      const template = state.templates[el.dataset.tid];
-      const entry = template && template.stations[el.dataset.station] && template.stations[el.dataset.station][Number(el.dataset.index)];
-      if (!entry) return;
+    if (change === 'action-reps') {
+      const found = templateEntryAt(el.dataset.tid, el.dataset.cycle, el.dataset.index);
+      if (!found) return;
+      const reps = String(el.value || '').trim();
+      if (!reps) {
+        el.value = found.entry.reps;
+        showToast('组次不能为空');
+        return;
+      }
+      found.entry.reps = reps;
+      saveState();
+      return;
+    }
+
+    if (change === 'action-load') {
+      const found = templateEntryAt(el.dataset.tid, el.dataset.cycle, el.dataset.index);
+      if (!found) return;
       if (!L.LOAD_TYPES.some(function (type) { return type.key === el.value; })) return;
       const increment = el.value === 'barbellLower' ? 5 : (el.value === 'barbellUpper' ? 2.5 : 0);
-      // The same exercise can appear in several day templates. Its loading rule
-      // applies to the exercise, so keep every matching slot consistent.
-      L.TEMPLATE_ORDER.forEach(function (tid) {
+      // The same exercise can appear in several templates or cycles. Its loading
+      // rule applies everywhere, so keep matching entries consistent.
+      L.getTemplateOrder(state).forEach(function (tid) {
         const template = state.templates[tid];
         if (!template) return;
-        L.STATIONS.forEach(function (station) {
-          (template.stations[station] || []).forEach(function (item) {
-            if (item.ex === entry.ex) {
+        (template.cycles || []).forEach(function (cycle) {
+          (cycle.entries || []).forEach(function (item) {
+            if (item.ex === found.entry.ex) {
               item.loadType = el.value;
               item.increment = increment;
             }
           });
         });
       });
-      saveState();
-      return;
-    }
-
-    if (change === 'template-reps') {
-      const template = state.templates[el.dataset.tid];
-      const entry = template && template.stations[el.dataset.station] && template.stations[el.dataset.station][Number(el.dataset.index)];
-      if (entry) {
-        const reps = String(el.value || '').trim();
-        if (reps) entry.reps = reps;
-      }
       saveState();
       return;
     }
