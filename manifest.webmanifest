@@ -1,7 +1,7 @@
 {
   "name": "冬训工作台",
   "short_name": "冬训",
-  "description": "高中男篮 2026–27 大周期、小周期、每日多循环训练、重量自动递进与效果 KPI。",
+  "description": "高中男篮 2026–27 大周期、小周期、每日多循环训练、个人重量与相对力量、自动备份和效果 KPI。",
   "lang": "zh-CN",
   "start_url": "./index.html",
   "scope": "./",

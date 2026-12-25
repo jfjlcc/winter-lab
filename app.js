@@ -3,6 +3,8 @@
 
   const L = window.WLLogic;
   const STORAGE_KEY = 'winter-lab-v1';
+  const AUTO_BACKUP_KEY = 'winter-lab-auto-backup-v1';
+  const AUTO_BACKUP_LIMIT = 5;
   const CYCLE_TONES = [
     { bg: '#fff0e2', fg: '#b65a20' },
     { bg: '#e9f4fb', fg: '#2d6d95' },
@@ -24,6 +26,7 @@
     weekMode: 'overview',
     selectedSession: null,
     selectedGroup: 'g1',
+    selectedAthlete: null,
     selectedWeek: 1,
     kpiMode: 'overview',
     kpiGroup: 'all',
@@ -50,6 +53,61 @@
     return CYCLE_TONES[((Number(index) || 0) % CYCLE_TONES.length + CYCLE_TONES.length) % CYCLE_TONES.length];
   }
 
+  function migrateGroupWeights(rawWeights, groups, roster) {
+    const output = {};
+    const groupIds = new Set(groups.map(function (group) { return group.id; }));
+    const athleteIds = new Set(roster.map(function (athlete) { return athlete.id; }));
+    Object.keys(rawWeights || {}).forEach(function (key) {
+      const split = key.indexOf('|');
+      if (split < 1) return;
+      const owner = key.slice(0, split);
+      const exId = key.slice(split + 1);
+      if (groupIds.has(owner)) {
+        roster.filter(function (athlete) { return athlete.group === owner; }).forEach(function (athlete) {
+          const newKey = athlete.id + '|' + exId;
+          if (!output[newKey]) output[newKey] = L.clone(rawWeights[key]);
+        });
+      } else if (athleteIds.has(owner)) {
+        output[key] = L.clone(rawWeights[key]);
+      }
+    });
+    return output;
+  }
+
+  function getAutoBackups() {
+    try {
+      const raw = localStorage.getItem(AUTO_BACKUP_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(list)) return [];
+      return list.filter(function (entry) {
+        return entry && entry.at && entry.state && typeof entry.state === 'object';
+      });
+    } catch (error) {
+      return [];
+    }
+  }
+
+  function rememberAutoBackup(previousRaw) {
+    if (!previousRaw) return;
+    try {
+      const previousState = JSON.parse(previousRaw);
+      if (!previousState || typeof previousState !== 'object' || !Array.isArray(previousState.roster)) return;
+      const list = getAutoBackups();
+      if (list.length && JSON.stringify(list[0].state) === JSON.stringify(previousState)) return;
+      list.unshift({ at: new Date().toISOString(), state: previousState });
+      localStorage.setItem(AUTO_BACKUP_KEY, JSON.stringify(list.slice(0, AUTO_BACKUP_LIMIT)));
+    } catch (error) {
+      // Auto backup is best-effort; the main save below is what matters most.
+    }
+  }
+
+  function formatBackupTime(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '—';
+    return String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0') + ' ' +
+      String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
+  }
+
   function normalizeState(raw) {
     const def = L.createDefaultState();
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.roster)) return def;
@@ -73,20 +131,25 @@
     const firstGroupId = groups[0].id;
 
     const roster = raw.roster.map(function (a, index) {
+      const bodyWeight = a && Number(a.bodyWeight);
       return {
         id: a && a.id ? String(a.id) : 'p' + (index + 1),
         name: a && a.name ? String(a.name) : '队员' + String(index + 1).padStart(2, '0'),
-        group: a && groups.some(function (g) { return g.id === a.group; }) ? a.group : firstGroupId
+        group: a && groups.some(function (g) { return g.id === a.group; }) ? a.group : firstGroupId,
+        bodyWeight: Number.isFinite(bodyWeight) && bodyWeight > 0 ? Number(bodyWeight.toFixed(1)) : null
       };
     });
 
+    let weights = raw.weights && typeof raw.weights === 'object' ? raw.weights : {};
+    if (Number(raw.version) < 5) weights = migrateGroupWeights(weights, groups, roster);
+
     return {
-      version: 4,
+      version: 5,
       roster: roster,
       groups: groups,
       templates: templates,
       templateAssignments: L.normalizeTemplateAssignments(raw.templateAssignments, templates),
-      weights: raw.weights && typeof raw.weights === 'object' ? raw.weights : {},
+      weights: weights,
       logs: raw.logs && typeof raw.logs === 'object' ? raw.logs : {},
       tests: raw.tests && typeof raw.tests === 'object' ? raw.tests : {},
       goals: raw.goals && typeof raw.goals === 'object' ? raw.goals : {},
@@ -97,7 +160,15 @@
   function loadState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) return normalizeState(JSON.parse(raw));
+      if (raw) {
+        try {
+          return normalizeState(JSON.parse(raw));
+        } catch (error) {
+          // A corrupt primary record can still be rescued from the automatic copy.
+        }
+      }
+      const backups = getAutoBackups();
+      if (backups.length) return normalizeState(backups[0].state);
     } catch (error) {
       // Fall through to fresh data when the on-device store is unavailable or corrupt.
     }
@@ -105,8 +176,15 @@
   }
 
   function saveState() {
+    const serialized = JSON.stringify(state);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      const previous = localStorage.getItem(STORAGE_KEY);
+      if (previous && previous !== serialized) rememberAutoBackup(previous);
+    } catch (error) {
+      // Keep trying the main save; unsupported storage is reported below.
+    }
+    try {
+      localStorage.setItem(STORAGE_KEY, serialized);
     } catch (error) {
       showToast('本机存储不可用，记得导出备份');
     }
@@ -123,6 +201,10 @@
     }
     if (!state.groups.some(function (g) { return g.id === ui.selectedGroup; })) {
       ui.selectedGroup = state.groups.length ? state.groups[0].id : 'g1';
+    }
+    const groupAthletes = state.roster.filter(function (athlete) { return athlete.group === ui.selectedGroup; });
+    if (!ui.selectedAthlete || !groupAthletes.some(function (athlete) { return athlete.id === ui.selectedAthlete; })) {
+      ui.selectedAthlete = groupAthletes.length ? groupAthletes[0].id : null;
     }
     if (!L.KPI_METRICS.some(function (metric) { return metric.key === ui.testMetric; })) {
       ui.testMetric = L.KPI_METRICS[0] ? L.KPI_METRICS[0].key : 'squat';
@@ -152,6 +234,10 @@
 
   function getSelectedGroup() {
     return L.getGroup(state, ui.selectedGroup) || state.groups[0];
+  }
+
+  function getSelectedAthlete() {
+    return state.roster.find(function (athlete) { return athlete.id === ui.selectedAthlete; }) || null;
   }
 
   function showToast(message) {
@@ -499,17 +585,21 @@
       const tone = cycleTone(cycleIndex);
       const rows = entries.map(function (entry) {
         const loaded = entry.loadType && entry.loadType !== 'none';
-        let weightTag = '';
-        if (loaded) {
-          const weight = L.getWeight(state, group.id, entry.ex, session.weekIndex);
-          weightTag = '<button type="button" class="weight-tag ' + (weight === null ? 'pending' : '') +
-            '" data-action="go-weight" data-week="' + session.weekIndex + '">' +
-            (weight === null ? '重量待填' : formatKg(weight) + ' kg') + '</button>';
+        let weightHtml = '';
+        if (loaded && members.length) {
+          weightHtml = '<div class="exercise-person-weights"><span class="exercise-person-label">个人重量</span>' +
+            members.map(function (athlete) {
+              const weight = L.getWeight(state, athlete.id, entry.ex, session.weekIndex);
+              return '<button type="button" class="weight-person-chip ' + (weight === null ? 'pending' : '') +
+                '" data-action="go-athlete-weight" data-week="' + session.weekIndex + '" data-athlete="' + esc(athlete.id) +
+                '" aria-label="查看 ' + esc(athlete.name) + ' 的个人重量">' + esc(athlete.name) +
+                '<strong>' + (weight === null ? '待填' : formatKg(weight) + ' kg') + '</strong></button>';
+            }).join('') + '</div>';
         }
         const loadTag = loaded ? '<span class="load-tag">' + esc(loadTypeLabel(entry.loadType)) + '</span>' : '';
         return '<div class="exercise-row"><div class="exercise-main"><div class="ex-name">' + esc(entry.name) + loadTag +
-          '</div></div><div class="exercise-right"><span class="ex-reps">' + entry.sets + '组 × ' + esc(entry.reps) + '</span>' +
-          weightTag + '</div></div>';
+          '</div></div><div class="exercise-right"><span class="ex-reps">' + entry.sets + '组 × ' + esc(entry.reps) + '</span></div>' +
+          weightHtml + '</div>';
       }).join('');
       return '<section class="card station-card"><div class="station-head"><span class="station-badge" style="background:' +
         tone.bg + ';color:' + tone.fg + '">' + cycleName + '</span><div class="station-title">' + cycleName +
@@ -546,79 +636,102 @@
       stationHtml + '</div>';
   }
 
-  function weightContext(groupId, exId, week) {
+  function weightContext(athleteId, exId, week) {
     const def = L.getExerciseDefinition(state, exId) || { loadType: 'none', increment: 0 };
-    const current = L.getWeight(state, groupId, exId, week);
-    const origin = L.getWeightOrigin(state, groupId, exId, week);
+    const current = L.getWeight(state, athleteId, exId, week);
+    const origin = L.getWeightOrigin(state, athleteId, exId, week);
     if (week === 1) {
       return current === null ? '起始重量，填一次，后面自动算' : '起始重量 · 后续按达标自动递进';
     }
     if (week === 8) {
-      const before = L.getWeight(state, groupId, exId, 6);
+      const before = L.getWeight(state, athleteId, exId, 6);
       if (before === null) return '待填 W1 起始重量';
       const base = '节前 W6 ' + formatKg(before) + ' → 回归 ' + formatKg(current) + '（约 87.5%）';
       return origin === 'manual' ? base + ' · 已手动改' : base;
     }
-    const prev = L.getWeight(state, groupId, exId, week - 1);
+    const prev = L.getWeight(state, athleteId, exId, week - 1);
     if (prev === null) return '待填 W1 起始重量';
     if (origin === 'manual') return '上周 ' + formatKg(prev) + ' → 本周手动';
-    if (L.isHeld(state, groupId, exId, week - 1)) return '上周未达标，保持 ' + formatKg(prev) + ' kg';
+    if (L.isHeld(state, athleteId, exId, week - 1)) return '上周未达标，保持 ' + formatKg(prev) + ' kg';
     const next = L.advanceWeightByDef(def, prev);
     const type = def.loadType === 'kettlebell' ? '（下一档壶铃）' : '';
     return '上周 ' + formatKg(prev) + ' → 自动 ' + formatKg(next) + type;
   }
 
+  function athleteWeightChipsHtml(athletes) {
+    return '<div class="athlete-strip" aria-label="选择队员">' + athletes.map(function (athlete) {
+      const active = athlete.id === ui.selectedAthlete;
+      return '<button type="button" class="athlete-chip ' + (active ? 'active' : '') + '" data-action="select-athlete" data-athlete="' +
+        esc(athlete.id) + '" aria-pressed="' + (active ? 'true' : 'false') + '">' + esc(athlete.name) + '</button>';
+    }).join('') + '</div>';
+  }
+
   function renderWeights() {
     const group = getSelectedGroup();
+    const athletes = state.roster.filter(function (athlete) { return athlete.group === group.id; });
+    const athlete = athletes.find(function (item) { return item.id === ui.selectedAthlete; }) || athletes[0] || null;
     const week = Number(ui.selectedWeek);
     const used = L.getUsedLoadedExercises(state);
     let missing = 0;
-    state.groups.forEach(function (g) {
+    state.roster.forEach(function (member) {
       used.forEach(function (exId) {
-        if (L.getWeight(state, g.id, exId, 1) === null) missing += 1;
+        if (L.getWeight(state, member.id, exId, 1) === null) missing += 1;
       });
     });
+    const selectedMissing = athlete ? used.filter(function (exId) {
+      return L.getWeight(state, athlete.id, exId, 1) === null;
+    }).length : 0;
 
-    const rows = used.map(function (exId) {
+    const rows = athlete ? used.map(function (exId) {
       const def = L.getExerciseDefinition(state, exId) || { name: exId, loadType: 'none' };
-      const weight = L.getWeight(state, group.id, exId, week);
-      const origin = L.getWeightOrigin(state, group.id, exId, week);
-      const held = L.isHeld(state, group.id, exId, week);
+      const weight = L.getWeight(state, athlete.id, exId, week);
+      const origin = L.getWeightOrigin(state, athlete.id, exId, week);
+      const held = L.isHeld(state, athlete.id, exId, week);
       const reps = L.getExerciseReps(state, exId);
-      const context = weightContext(group.id, exId, week);
+      const context = weightContext(athlete.id, exId, week);
       const isManual = origin === 'manual';
       const metButton = week <= 6
-        ? '<button type="button" class="met-toggle ' + (held ? 'off' : '') + '" data-action="toggle-hold" data-group="' + esc(group.id) +
+        ? '<button type="button" class="met-toggle ' + (held ? 'off' : '') + '" data-action="toggle-hold" data-athlete="' + esc(athlete.id) +
           '" data-ex="' + exId + '" data-week="' + week + '"' + (weight === null ? ' disabled' : '') + '>' +
           (held ? '未达标' : '达标') + '</button>'
         : '';
       const resetButton = isManual
-        ? '<button type="button" class="text-btn" data-action="clear-edit" data-group="' + esc(group.id) + '" data-ex="' + exId +
+        ? '<button type="button" class="text-btn" data-action="clear-edit" data-athlete="' + esc(athlete.id) + '" data-ex="' + exId +
           '" data-week="' + week + '">恢复自动</button>'
         : '';
       return '<div class="weight-row"><div class="weight-row-top"><div><div class="weight-ex-name">' + esc(def.name) +
         '<span class="load-tag">' + esc(loadTypeLabel(def.loadType)) + '</span>' + (isManual ? '<span class="chip chip-accent">手动</span>' : '') +
         '</div><div class="weight-meta">' + esc(reps) + '</div></div><div class="weight-input-wrap"><input class="weight-input" type="number" inputmode="decimal" step="0.5" min="0" placeholder="' +
-        (week === 1 ? '填' : '自动') + '" value="' + (weight === null ? '' : formatKg(weight)) + '" data-change="weight" data-group="' +
-        esc(group.id) + '" data-ex="' + exId + '" data-week="' + week + '" aria-label="' + esc(def.name) + ' 第' + week + '周重量"><span class="weight-unit">kg</span></div></div>' +
+        (week === 1 ? '填' : '自动') + '" value="' + (weight === null ? '' : formatKg(weight)) + '" data-change="weight" data-athlete="' +
+        esc(athlete.id) + '" data-ex="' + exId + '" data-week="' + week + '" aria-label="' + esc(athlete.name) + ' ' + esc(def.name) + ' 第' + week + '周重量"><span class="weight-unit">kg</span></div></div>' +
         '<div class="weight-row-bottom"><span class="weight-context">' + esc(context) + '</span><span class="weight-actions">' +
         resetButton + metButton + '</span></div></div>';
-    }).join('');
+    }).join('') : '';
 
     const missingHtml = missing > 0
-      ? '<div class="weight-note" style="margin-top:8px"><span class="chip chip-accent">还差 ' + missing + ' 项起始重量</span>' +
+      ? '<div class="weight-note" style="margin-top:8px"><span class="chip chip-accent">全队还差 ' + missing + ' 项起始重量</span>' +
         (week !== 1 ? '<button type="button" class="text-btn" data-action="select-week" data-week="1">去 W1 填写</button>' : '<span>在 W1 逐个填入</span>') + '</div>'
       : '';
+    const athleteHtml = athlete
+      ? '<div class="weight-person-head"><div class="weight-person-copy"><span class="weight-person-name">' + esc(athlete.name) +
+        '</span><span class="weight-person-group">' + esc(group.name) + '</span></div><div class="weight-person-meta"><span>体重 ' +
+        (athlete.bodyWeight ? formatKg(athlete.bodyWeight) + ' kg' : '未填') + '</span>' +
+        (selectedMissing > 0 ? '<span class="chip chip-accent">还差 ' + selectedMissing + ' 项 W1</span>' : '') +
+        '</div></div>' : '';
+    const listHtml = athlete
+      ? (used.length ? '<div class="card weight-list-card">' + athleteHtml + rows + '</div>'
+        : '<div class="card card-subtle"><span class="hint">当前模板里没有负重动作。</span></div>')
+      : '<div class="card card-subtle"><span class="hint">' +
+        (state.roster.length ? '这个组还没有队员，去设置里添加或改组。' : '还没有队员，去设置里添加。') + '</span></div>';
 
     return '<div class="view weights-view">' +
       '<div class="week-top-nav"><button type="button" class="back-link" data-action="week-overview">← 返回小周期 W' + week +
-      '</button><span class="soft-tag">按组统一重量</span></div>' +
+      '</button><span class="soft-tag">按个人重量</span></div>' +
       '<section class="card weight-hero"><p class="section-kicker">W1–W8</p><h2>重量与自动递进</h2>' +
-      '<p>W1 填起始重量；每周按“达标才加”自动算。默认达标，未达标再点一下。任何一周都能手动改，改完会作为后面几周的起点。</p>' +
+      '<p>先选队员，W1 填他的起始重量；每周按“达标才加”自动算。默认达标，未达标再点一下。任何一周都能手动改，改完会作为后面几周的起点。</p>' +
       '<p class="weight-rules">壶铃档位 5 / 8 / 10 / 15 / 20 kg · 杠铃片最小 1.25 kg · 下肢杠铃 +5 kg、上肢杠铃 +2.5 kg</p>' + missingHtml + '</section>' +
       weekTabsHtml() + groupTabsHtml() +
-      (used.length ? '<div class="card weight-list-card">' + rows + '</div>'
-        : '<div class="card card-subtle"><span class="hint">当前模板里没有负重动作。</span></div>') +
+      (athletes.length ? athleteWeightChipsHtml(athletes) : '') + listHtml +
       '</div>';
   }
 
@@ -702,10 +815,14 @@
         goalBar = '<div class="bar"><span style="width:' + Math.round(summary.goalProgress * 100) + '%"></span></div>';
       }
     }
+    const relative = metric.unit === 'kg' && athlete.bodyWeight && summary.latest !== null
+      ? summary.latest / athlete.bodyWeight : null;
+    const relativeHtml = relative !== null
+      ? '<div class="metric-relative">相对力量 ' + formatKg(relative) + '×体重</div>' : '';
 
     return '<div class="metric-tile"><div class="metric-top"><span class="metric-name">' + esc(metric.shortLabel) +
       '</span><span class="metric-unit">' + esc(metric.unit) + '</span></div><div class="metric-value-row">' + valueHtml +
-      '</div><div class="metric-sub">' + sub + '</div>' + goalLine + goalBar + '</div>';
+      '</div><div class="metric-sub">' + sub + '</div>' + relativeHtml + goalLine + goalBar + '</div>';
   }
 
   function renderKpiAthleteCard(athlete) {
@@ -718,9 +835,12 @@
     const badge = goalCount
       ? '<span class="chip ' + (metCount === goalCount ? 'chip-green' : 'chip-accent') + '">KPI达标 ' + metCount + '/' + goalCount + '</span>'
       : '<span class="chip">目标未设</span>';
-    return '<div class="card athlete-kpi"><div class="athlete-kpi-head"><div class="kpi-name-row"><span class="kpi-name">' +
-      esc(athlete.name) + '</span><span class="kpi-group">' + esc(group ? group.name : '') + '</span></div>' + badge +
-      '</div><div class="metric-grid">' + L.KPI_METRICS.map(function (metric) {
+    return '<div class="card athlete-kpi"><div class="athlete-kpi-head"><div class="kpi-person"><div class="kpi-name-row"><span class="kpi-name">' +
+      esc(athlete.name) + '</span><span class="kpi-group">' + esc(group ? group.name : '') + '</span></div>' +
+      '<div class="kpi-person-meta">体重 ' + esc(athlete.bodyWeight ? formatKg(athlete.bodyWeight) + ' kg' : '未填') + '</div></div>' +
+      '<div class="kpi-head-actions">' + badge +
+      '<button type="button" class="text-btn kpi-report-btn" data-action="export-athlete-report" data-athlete="' + esc(athlete.id) +
+      '" aria-label="' + esc(athlete.name) + ' 导出个人报告">导出报告</button></div></div><div class="metric-grid">' + L.KPI_METRICS.map(function (metric) {
         return renderMetricTile(athlete, metric);
       }).join('') + '</div></div>';
   }
@@ -728,7 +848,7 @@
   function renderKpiOverview() {
     const testDates = L.getTestDates(state);
     const hero = '<div class="card kpi-banner"><p class="eyebrow">效果 KPI</p><h2>深蹲 · 卧推 · CMJ · 硬拉</h2>' +
-      '<p>只看测试日成绩：起点、最近一次和变化。训练完成情况不再记录。</p>' +
+      '<p>只看测试日成绩：起点、最近一次和变化。填好个人体重后显示相对力量；每张卡片可导出个人报告。</p>' +
       '<div class="kpi-actions"><button type="button" class="btn btn-primary btn-small" data-action="open-new-test">新增测试日</button>' +
       '<button type="button" class="btn btn-ghost btn-small" data-action="open-goals">目标设置</button></div></div>';
 
@@ -847,7 +967,10 @@
       return '<div class="roster-row"><input class="text-input" type="text" value="' + esc(athlete.name) +
         '" data-change="athlete-name" data-athlete="' + esc(athlete.id) + '" aria-label="队员姓名"><select class="select" data-change="athlete-group" data-athlete="' +
         esc(athlete.id) + '" aria-label="分组">' + groupOptions + '</select><button type="button" class="row-remove" data-action="remove-athlete" data-athlete="' +
-        esc(athlete.id) + '" aria-label="删除队员 ' + esc(athlete.name) + '" title="删除队员">×</button></div>';
+        esc(athlete.id) + '" aria-label="删除队员 ' + esc(athlete.name) + '" title="删除队员">×</button>' +
+        '<label class="roster-weight-field"><span>体重</span><input class="roster-weight-input" type="number" inputmode="decimal" step="0.1" min="0" placeholder="未填" value="' +
+        (athlete.bodyWeight ? formatKg(athlete.bodyWeight) : '') + '" data-change="athlete-weight" data-athlete="' + esc(athlete.id) +
+        '" aria-label="' + esc(athlete.name) + ' 体重 kg"><span>kg</span></label></div>';
     }).join('');
 
     const templateOrder = L.getTemplateOrder(state);
@@ -936,11 +1059,22 @@
     const rotationWarning = templateOrder.length && state.groups.length > minCycles
       ? '<p class="template-warning">现在有 ' + state.groups.length + ' 个组，有的模板只有 ' + minCycles + ' 个循环。轮转按分组顺序自动错开，组数多于循环数时会有多组在同一循环。</p>'
       : '';
+    const autoBackups = getAutoBackups();
+    const autoBackupRows = autoBackups.map(function (entry, index) {
+      return '<div class="auto-backup-row"><span>' + esc(formatBackupTime(entry.at)) + '</span>' +
+        '<button type="button" class="text-btn" data-action="restore-auto-backup" data-backup-index="' + index +
+        '" aria-label="恢复到 ' + esc(formatBackupTime(entry.at)) + ' 的自动备份">恢复</button></div>';
+    }).join('');
+    const autoBackupHtml = '<div class="auto-backup-box"><div class="auto-backup-head"><span>自动本地备份</span><span class="chip">' +
+      autoBackups.length + ' 份</span></div><p class="settings-note">每次保存前，自动把上一版留在这台手机里，最多保留 ' +
+      AUTO_BACKUP_LIMIT + ' 份。恢复会替换当前数据；替换前也会先把当前数据留一份。换机、清理浏览器前仍要“导出备份”。</p>' +
+      (autoBackups.length ? '<div class="auto-backup-list">' + autoBackupRows + '</div>'
+        : '<p class="hint">还没有自动备份，修改任意设置后就会出现。</p>') + '</div>';
 
     return '<div class="view settings-view">' +
-      '<section class="settings-intro"><p class="section-kicker">设置</p><h2>训练设置</h2><p>名单、分队、训练模板和大周期阶段都可以在手机上直接改。</p></section>' +
+      '<section class="settings-intro"><p class="section-kicker">设置</p><h2>训练设置</h2><p>名单、分队、训练模板、个人体重和大周期阶段都可以在手机上直接改。</p></section>' +
       '<details class="card settings-section" data-detail-key="settings:people"' + openAttribute('settings:people') + '><summary>队员与分组<span class="summary-sub">' + state.roster.length + ' 人 · ' + state.groups.length + ' 组</span></summary>' +
-      '<div class="settings-body"><p class="settings-note">分组名称可以直接改；点“添加分组”加新组，点“添加队员”加新队员（先放进第一个组，右边的下拉可以改组）。轮转按分组顺序自动错开，不再单独设置起始站。</p>' +
+      '<div class="settings-body"><p class="settings-note">分组名称可以直接改；点“添加分组”加新组，点“添加队员”加新队员（先放进第一个组，右边的下拉可以改组）。每名队员下面可以填体重，用于 KPI 相对力量。轮转按分组顺序自动错开，不再单独设置起始站。</p>' +
       '<div class="settings-subsection-head"><span>分组</span><button type="button" class="btn btn-ghost btn-small" data-action="add-group">＋ 添加分组</button></div>' +
       '<div class="group-edit-list">' + groupRows + '</div>' +
       '<div class="settings-subsection-head roster-subhead"><span>队员</span><button type="button" class="btn btn-ghost btn-small" data-action="add-athlete">＋ 添加队员</button></div>' +
@@ -957,11 +1091,12 @@
       '<div class="data-actions" style="margin-top:12px"><button type="button" class="btn btn-ghost btn-small" data-action="reset-macro">恢复默认大周期</button></div></div></details>' +
       '<section class="card settings-data"><div class="card-head"><div><p class="section-kicker">数据与备份</p><h2>数据只在这台手机</h2></div></div>' +
       '<p class="settings-note">数据保存在本机浏览器，不会上传服务器。升级、换机或清理浏览器前，记得导出备份。</p>' +
+      autoBackupHtml +
       '<div class="data-actions"><button type="button" class="btn btn-primary btn-wide" data-action="export">导出备份</button>' +
       '<label class="btn btn-ghost import-label">导入备份<input type="file" accept="application/json,.json" data-change="import-file"></label>' +
       '<button type="button" class="btn btn-ghost" data-action="demo">填入演示数据</button>' +
       '<button type="button" class="btn btn-danger" data-action="reset">重置全部</button></div></section>' +
-      '<div class="about-card"><strong>冬训工作台 v0.4</strong><br>2026–27 大周期 · 52 周 · 队员和分组可增改 · 模板/循环/动作可增删。<br>效果 KPI：深蹲、卧推、CMJ、硬拉，只看测试日结果。训练记录和完成度不再记录；动作名称可自由输入，大周期、小周期、每日训练和重量递进都可以在手机上查看。</div>' +
+      '<div class="about-card"><strong>冬训工作台 v0.5</strong><br>2026–27 大周期 · 52 周 · 个人体重/个人重量/相对力量 · 自动本地备份与个人报告。<br>效果 KPI：深蹲、卧推、CMJ、硬拉，只看测试日结果。训练记录和完成度不再记录；动作名称可自由输入，大周期、小周期、每日训练和重量递进都可以在手机上查看。</div>' +
       '</div>';
   }
 
@@ -999,6 +1134,11 @@
   }
 
   function deleteAthleteReferences(athleteId) {
+    if (state.weights) {
+      Object.keys(state.weights).forEach(function (key) {
+        if (key.indexOf(athleteId + '|') === 0) delete state.weights[key];
+      });
+    }
     if (state.tests) {
       Object.keys(state.tests).forEach(function (date) {
         const test = state.tests[date];
@@ -1160,6 +1300,15 @@
       return;
     }
 
+    if (action === 'select-athlete') {
+      const athlete = state.roster.find(function (item) { return item.id === el.dataset.athlete; });
+      if (!athlete) return;
+      ui.selectedGroup = athlete.group;
+      ui.selectedAthlete = athlete.id;
+      render({ keepScroll: true });
+      return;
+    }
+
     if (action === 'select-week') {
       ui.selectedWeek = Number(el.dataset.week);
       ensureUi();
@@ -1175,18 +1324,30 @@
       return;
     }
 
+    if (action === 'go-athlete-weight') {
+      const athlete = state.roster.find(function (item) { return item.id === el.dataset.athlete; });
+      if (!athlete) return;
+      ui.selectedWeek = Number(el.dataset.week);
+      ui.selectedGroup = athlete.group;
+      ui.selectedAthlete = athlete.id;
+      ui.weekMode = 'weights';
+      ui.tab = 'week';
+      render();
+      return;
+    }
+
     if (action === 'toggle-hold') {
-      const groupId = el.dataset.group;
+      const athleteId = el.dataset.athlete;
       const exId = el.dataset.ex;
       const week = Number(el.dataset.week);
-      L.setHold(state, groupId, exId, week, !L.isHeld(state, groupId, exId, week));
+      L.setHold(state, athleteId, exId, week, !L.isHeld(state, athleteId, exId, week));
       saveState();
       render({ keepScroll: true });
       return;
     }
 
     if (action === 'clear-edit') {
-      L.clearWeekEdit(state, el.dataset.group, el.dataset.ex, Number(el.dataset.week));
+      L.clearWeekEdit(state, el.dataset.athlete, el.dataset.ex, Number(el.dataset.week));
       saveState();
       render({ keepScroll: true });
       return;
@@ -1195,7 +1356,7 @@
     if (action === 'add-athlete') {
       const id = nextId('p', state.roster.map(function (athlete) { return athlete.id; }));
       const name = uniqueName('新队员', state.roster.map(function (athlete) { return athlete.name; }));
-      state.roster.push({ id: id, name: name, group: state.groups[0].id });
+      state.roster.push({ id: id, name: name, group: state.groups[0].id, bodyWeight: null });
       saveState();
       render({ keepScroll: true });
       showToast('已添加队员，可在下面改名字和分组');
@@ -1205,7 +1366,7 @@
     if (action === 'remove-athlete') {
       const athlete = state.roster.find(function (item) { return item.id === el.dataset.athlete; });
       if (!athlete) return;
-      if (!window.confirm('删除队员「' + athlete.name + '」？这个队员的测试和目标也会删除。')) return;
+      if (!window.confirm('删除队员「' + athlete.name + '」？他的个人重量、测试和目标也会删除。')) return;
       state.roster = state.roster.filter(function (item) { return item.id !== athlete.id; });
       deleteAthleteReferences(athlete.id);
       saveState();
@@ -1341,6 +1502,39 @@
       return;
     }
 
+    if (action === 'export-athlete-report') {
+      exportAthleteReport(el.dataset.athlete);
+      return;
+    }
+
+    if (action === 'restore-auto-backup') {
+      const entry = getAutoBackups()[Number(el.dataset.backupIndex)];
+      if (!entry) {
+        showToast('这份自动备份不在了');
+        return;
+      }
+      if (!window.confirm('恢复到 ' + formatBackupTime(entry.at) + ' 的自动备份？当前数据会被替换；替换前会先把当前数据留一份。')) return;
+      try {
+        state = normalizeState(JSON.parse(JSON.stringify(entry.state)));
+        ui.selectedSession = L.getInitialSession(new Date());
+        ui.selectedWeek = ui.selectedSession ? L.getSelectedWeekFromDate(ui.selectedSession) : 1;
+        ui.selectedGroup = state.groups[0].id;
+        ui.selectedAthlete = null;
+        ui.kpiMode = 'overview';
+        ui.kpiGroup = 'all';
+        ui.testDate = null;
+        ui.testMetric = 'squat';
+        ui.weekMode = 'overview';
+        ui.tab = 'settings';
+        saveState();
+        render();
+        showToast('已恢复自动备份');
+      } catch (error) {
+        showToast('自动备份恢复失败');
+      }
+      return;
+    }
+
     if (action === 'reset-macro') {
       if (!window.confirm('恢复默认大周期阶段和默认负荷评分？名单、模板、重量和 KPI 不受影响。')) return;
       state.macro = L.createDefaultMacro();
@@ -1355,6 +1549,7 @@
       state = L.fillDemo(state);
       ui.selectedSession = L.getInitialSession(new Date());
       ui.selectedWeek = ui.selectedSession ? L.getSelectedWeekFromDate(ui.selectedSession) : 1;
+      ui.selectedAthlete = null;
       ui.kpiMode = 'overview';
       ui.kpiGroup = 'all';
       ui.testMetric = 'squat';
@@ -1372,6 +1567,7 @@
       ui.selectedSession = L.getInitialSession(new Date());
       ui.selectedWeek = ui.selectedSession ? L.getSelectedWeekFromDate(ui.selectedSession) : 1;
       ui.selectedGroup = state.groups[0].id;
+      ui.selectedAthlete = null;
       ui.kpiMode = 'overview';
       ui.kpiGroup = 'all';
       ui.testMetric = 'squat';
@@ -1405,11 +1601,11 @@
     }
 
     if (change === 'weight') {
-      const groupId = el.dataset.group;
+      const athleteId = el.dataset.athlete;
       const exId = el.dataset.ex;
       const week = Number(el.dataset.week);
-      if (week === 1) L.setStartWeight(state, groupId, exId, el.value);
-      else L.setWeekEdit(state, groupId, exId, week, el.value);
+      if (week === 1) L.setStartWeight(state, athleteId, exId, el.value);
+      else L.setWeekEdit(state, athleteId, exId, week, el.value);
       saveState();
       render({ keepScroll: true });
       return;
@@ -1434,6 +1630,25 @@
       if (athlete && L.getGroup(state, el.value)) athlete.group = el.value;
       saveState();
       render({ keepScroll: true });
+      return;
+    }
+
+    if (change === 'athlete-weight') {
+      const athlete = state.roster.find(function (a) { return a.id === el.dataset.athlete; });
+      if (!athlete) return;
+      const rawValue = String(el.value || '').trim();
+      if (!rawValue) {
+        athlete.bodyWeight = null;
+      } else {
+        const value = Number(rawValue);
+        if (!Number.isFinite(value) || value <= 0) {
+          el.value = athlete.bodyWeight ? formatKg(athlete.bodyWeight) : '';
+          showToast('请输入大于 0 的体重');
+          return;
+        }
+        athlete.bodyWeight = Number(value.toFixed(1));
+      }
+      saveState();
       return;
     }
 
@@ -1637,21 +1852,24 @@
     const stamp = L.toISO(now) + '-' + String(now.getHours()).padStart(2, '0') + String(now.getMinutes()).padStart(2, '0');
     const filename = 'winter-lab-backup-' + stamp + '.json';
     const text = JSON.stringify(state, null, 2);
+    shareOrDownloadFile(filename, text, 'application/json', '备份已分享 / 保存');
+  }
 
-    const shareFile = new File([text], filename, { type: 'application/json' });
+  function shareOrDownloadFile(filename, text, mime, successToast) {
+    const shareFile = new File([text], filename, { type: mime });
     if (navigator.canShare && navigator.canShare({ files: [shareFile] }) && navigator.share) {
-      navigator.share({ files: [shareFile], title: '冬训工作台备份' }).then(function () {
-        showToast('备份已分享 / 保存');
+      navigator.share({ files: [shareFile], title: '冬训工作台' }).then(function () {
+        showToast(successToast || '文件已分享 / 保存');
       }).catch(function (error) {
-        if (error && error.name !== 'AbortError') fallbackDownload(filename, text);
+        if (error && error.name !== 'AbortError') fallbackDownload(filename, text, mime, successToast);
       });
       return;
     }
-    fallbackDownload(filename, text);
+    fallbackDownload(filename, text, mime, successToast);
   }
 
-  function fallbackDownload(filename, text) {
-    const blob = new Blob([text], { type: 'application/json' });
+  function fallbackDownload(filename, text, mime, successToast) {
+    const blob = new Blob([text], { type: mime || 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -1660,7 +1878,96 @@
     a.click();
     a.remove();
     window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-    showToast('备份文件已生成');
+    showToast(successToast || '备份文件已生成');
+  }
+
+  function buildAthleteReportHtml(athlete) {
+    const group = L.getGroup(state, athlete.group);
+    const summaries = L.KPI_METRICS.map(function (metric) {
+      return { metric: metric, summary: L.getMetricSummary(state, athlete.id, metric.key) };
+    });
+    const cards = summaries.map(function (item) {
+      const metric = item.metric;
+      const summary = item.summary;
+      const latestText = summary.latest === null ? '—' : formatKg(summary.latest);
+      let changeText = '未测试';
+      if (summary.tested) {
+        if (summary.hasChange) {
+          changeText = '起始 ' + formatKg(summary.baseline) + ' · ' + formatDelta(summary.change, metric.unit);
+        } else {
+          changeText = '首次测试';
+        }
+      }
+      const relative = metric.unit === 'kg' && athlete.bodyWeight && summary.latest !== null
+        ? '<div class="metric-relative">相对力量 ' + formatKg(summary.latest / athlete.bodyWeight) + '×体重</div>' : '';
+      let goalText = '';
+      if (summary.hasGoal) {
+        if (summary.latest === null) goalText = '目标 ' + formatKg(summary.goal) + ' ' + metric.unit;
+        else if (summary.met) goalText = '已达标 · 目标 ' + formatKg(summary.goal) + ' ' + metric.unit;
+        else goalText = '目标 ' + formatKg(summary.goal) + ' ' + metric.unit + ' · 还差 ' + formatKg(summary.goal - summary.latest) + ' ' + metric.unit;
+      }
+      return '<div class="metric-card"><div class="metric-head"><span>' + esc(metric.label) + '</span><span>' +
+        esc(metric.unit) + '</span></div><div class="metric-value">' + latestText + '</div><div class="metric-change">' +
+        esc(changeText) + '</div>' + relative + (goalText ? '<div class="metric-goal">' + esc(goalText) + '</div>' : '') + '</div>';
+    }).join('');
+
+    const testDates = L.getTestDates(state).filter(function (date) {
+      return L.KPI_METRICS.some(function (metric) {
+        return L.getTestValue(state, date, athlete.id, metric.key) !== null;
+      });
+    });
+    const historyRows = testDates.map(function (date) {
+      return '<tr><td>' + esc(L.formatMD(date) + ' · ' + L.weekdayCN(date)) + '</td>' +
+        L.KPI_METRICS.map(function (metric) {
+          const value = L.getTestValue(state, date, athlete.id, metric.key);
+          return '<td>' + (value === null ? '—' : formatKg(value) + ' ' + esc(metric.unit)) + '</td>';
+        }).join('') + '</tr>';
+    }).join('');
+    const historyTable = historyRows
+      ? '<table><thead><tr><th>测试日</th>' + L.KPI_METRICS.map(function (metric) {
+          return '<th>' + esc(metric.label) + '<small>' + esc(metric.unit) + '</small></th>';
+        }).join('') + '</tr></thead><tbody>' + historyRows + '</tbody></table>'
+      : '<p class="empty">这个队员还没有测试成绩。</p>';
+    const now = new Date();
+    const generatedDate = L.toISO(now) + ' ' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+    const bodyWeight = athlete.bodyWeight ? formatKg(athlete.bodyWeight) + ' kg' : '未填';
+
+    return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+      '<title>' + esc(athlete.name) + ' · KPI 个人报告</title><style>' +
+      '*{box-sizing:border-box}body{margin:0;background:#edf2f4;color:#20394a;font-family:"Microsoft YaHei","PingFang SC",sans-serif;line-height:1.6}' +
+      '.report{max-width:900px;margin:24px auto;padding:34px 38px 28px;background:#fff;border-radius:16px}' +
+      '.top{display:flex;justify-content:space-between;gap:20px;align-items:flex-start;border-bottom:3px solid #245f6a;padding-bottom:18px}' +
+      '.eyebrow{margin:0;color:#5d8790;font-size:12px;font-weight:700;letter-spacing:.08em}.title{margin:5px 0 0;font-size:34px;line-height:1.2}' +
+      '.generated{color:#7e929d;font-size:12px;text-align:right;white-space:nowrap}.profile{display:flex;flex-wrap:wrap;gap:10px 24px;padding:18px 0;color:#516b79;font-size:14px}' +
+      '.profile strong{color:#1f3d4d;font-size:20px}.section-title{margin:22px 0 10px;font-size:16px}' +
+      '.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.metric-card{padding:14px 16px;border:1px solid #dce9ed;border-radius:12px;background:#f8fbfc}' +
+      '.metric-head{display:flex;justify-content:space-between;color:#607b89;font-size:12px}.metric-value{margin-top:3px;color:#163748;font-size:31px;font-weight:800;line-height:1.2}' +
+      '.metric-change{margin-top:3px;color:#6e8794;font-size:12px}.metric-relative{margin-top:4px;color:#1f7568;font-size:13px;font-weight:700}' +
+      '.metric-goal{margin-top:4px;color:#8d6c37;font-size:12px}.metric-goal.met{color:#237662}' +
+      'table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:10px 9px;text-align:left;border-bottom:1px solid #e3ecef}th{color:#647d8b;font-size:12px}th small{display:block;margin-top:2px;font-weight:400;color:#98a9b2}' +
+      '.note{margin:20px 0 0;padding-top:12px;border-top:1px solid #e2ebef;color:#8195a1;font-size:11px}.empty{color:#7b919e;font-size:13px}' +
+      '@media(max-width:640px){.report{margin:0;padding:22px 16px;border-radius:0}.title{font-size:28px}.top{display:block}.generated{margin-top:8px;text-align:left}.metrics{grid-template-columns:1fr}}' +
+      '@media print{body{background:#fff}.report{max-width:none;margin:0;padding:0;border-radius:0}.metric-card{break-inside:avoid}table{break-inside:avoid}}' +
+      '</style></head><body><main class="report"><header class="top"><div><p class="eyebrow">高中男篮 · 冬训工作台</p><h1 class="title">' +
+      esc(athlete.name) + ' · KPI 个人报告</h1></div><div class="generated">生成于 ' + esc(generatedDate) + '</div></header>' +
+      '<div class="profile"><span><strong>' + esc(group ? group.name : '') + '</strong></span><span>体重 <strong style="font-size:16px">' +
+      esc(bodyWeight) + '</strong></span><span>测试日 <strong style="font-size:16px">' + testDates.length + '</strong> 次</span></div>' +
+      '<h2 class="section-title">四项 KPI · 最近成绩</h2><section class="metrics">' + cards + '</section>' +
+      '<h2 class="section-title">测试记录</h2>' + historyTable +
+      '<p class="note">相对力量 = 力量成绩 ÷ 体重（按当前个人档案体重计算）。CMJ 单位 cm。数据来自本机冬训工作台 v0.5，仅供队内训练参考。</p>' +
+      '</main></body></html>';
+  }
+
+  function exportAthleteReport(athleteId) {
+    const athlete = state.roster.find(function (item) { return item.id === athleteId; });
+    if (!athlete) {
+      showToast('未找到这个队员');
+      return;
+    }
+    const safeName = String(athlete.name || '运动员').replace(/[\\/:*?"<>|]/g, '_').trim() || '运动员';
+    const now = new Date();
+    const filename = 'winter-lab-' + safeName + '-report-' + L.toISO(now) + '.html';
+    shareOrDownloadFile(filename, buildAthleteReportHtml(athlete), 'text/html;charset=utf-8', '个人报告已生成，可打印为 PDF');
   }
 
   function handleImportFile(file) {
@@ -1674,6 +1981,7 @@
         ui.selectedSession = L.getInitialSession(new Date());
         ui.selectedWeek = ui.selectedSession ? L.getSelectedWeekFromDate(ui.selectedSession) : 1;
         ui.selectedGroup = state.groups[0].id;
+        ui.selectedAthlete = null;
         ui.kpiMode = 'overview';
         ui.kpiGroup = 'all';
         ui.testDate = null;

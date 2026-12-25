@@ -504,11 +504,12 @@
       roster.push({
         id: 'p' + i,
         name: '队员' + pad2(i),
-        group: groupId
+        group: groupId,
+        bodyWeight: null
       });
     }
     return {
-      version: 4,
+      version: 5,
       roster: roster,
       groups: [
         { id: 'g1', name: '1组' },
@@ -1086,12 +1087,24 @@
       g3: { squat: 60, trapbar: 70, bench: 40, bulgarian: 12, ohp: 15, lateral: 8, twist: 10 },
       g4: { squat: 70, trapbar: 80, bench: 45, bulgarian: 15, ohp: 15, lateral: 8, twist: 12 }
     };
-    Object.keys(sample).forEach(function (gid) {
-      Object.keys(sample[gid]).forEach(function (ex) {
-        setStartWeight(next, gid, ex, sample[gid][ex]);
+    const demoBodyWeights = [62, 66, 60, 70, 74, 68, 76, 80, 72, 82, 86, 78, 90];
+    next.roster.forEach(function (athlete, index) {
+      if (!(Number(athlete.bodyWeight) > 0)) {
+        athlete.bodyWeight = demoBodyWeights[index % demoBodyWeights.length];
+      }
+    });
+    // v0.5 weights are per athlete. Use the old group-tier samples as a demo
+    // starting point, then let each athlete progress independently.
+    next.groups.forEach(function (group, groupIndex) {
+      const level = sample['g' + (Math.min(groupIndex, 3) + 1)] || sample.g1;
+      next.roster.filter(function (athlete) { return athlete.group === group.id; }).forEach(function (athlete) {
+        Object.keys(level).forEach(function (ex) {
+          setStartWeight(next, athlete.id, ex, level[ex]);
+        });
       });
     });
-    setHold(next, 'g2', 'squat', 1, true);
+    const demoHoldAthlete = next.groups[1] && next.roster.find(function (athlete) { return athlete.group === next.groups[1].id; });
+    if (demoHoldAthlete) setHold(next, demoHoldAthlete.id, 'squat', 1, true);
 
     // Demo outcome KPIs: a baseline and a later test for every athlete.
     const baseValues = {
